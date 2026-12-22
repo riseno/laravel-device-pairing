@@ -14,10 +14,10 @@ Rust 1.99, Laravel Rust 0.4 (`laravel-rust =0.4.0`), and PostgreSQL, MySQL or SQ
 
 ```toml
 [dependencies]
-laravel-device-pairing = { git = "https://github.com/riseno/laravel-device-pairing", features = ["organization", "qr"] }
+laravel-device-pairing = { version = "0.1", features = ["organization", "qr"] }
 ```
 
-Leave out `organization` without [laravel-organization](https://crates.io/crates/laravel-organization), and `qr` if the app draws its QR codes itself. Until the first release it comes from GitHub, and `Cargo.lock` pins the commit.
+Leave out `organization` without [laravel-organization](https://crates.io/crates/laravel-organization), and `qr` if the app draws its QR codes itself.
 
 ## At a glance
 

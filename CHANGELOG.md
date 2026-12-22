@@ -3,9 +3,11 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.1.0
 
-For Laravel Rust 0.4 (`laravel-rust =0.4.0`). Not yet published.
+Released on 2026-12-22.
+
+Pair a device to an account in Laravel Rust 0.4 (`laravel-rust =0.4.0`): a signed-in phone shows a short single-use code or a QR code, and the new device gets a token of its own, for any model whatever its key. It comes with a guard, abilities, an organization check for laravel-organization 0.4, and a pruning command.
 
 ### Added
 

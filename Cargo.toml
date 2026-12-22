@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-device-pairing"
 keywords = ["laravel", "pairing", "qr-code", "authentication", "device"]
 categories = ["web-programming", "authentication"]
 exclude = [".env", "*.sqlite*"]
-# Until the first release.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.
