@@ -9,7 +9,7 @@ mod common;
 
 use common::{
     APP_KEY, Kiosk, Person, application, cluster, cluster_with, kiosk_named, pairing, person,
-    refusal,
+    refusal, request, request_from,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::auth::Authenticatable;
@@ -76,6 +76,7 @@ async fn a_device_pairs_with_the_code_and_signs_in_as_the_kid() {
     assert_eq!(body["device"]["owner_id"], maya.id.to_string());
     assert_eq!(body["device"]["abilities"], json!(["chores:read"]));
     assert!(body["device"].get("token").is_none(), "{body}");
+    assert!(body["device"].get("organization_id").is_none(), "{body}");
 
     let me = app.get("/api/me").token(&token).await;
     me.assert_ok().assert_json(json!({
@@ -96,10 +97,14 @@ async fn a_device_pairs_with_the_code_and_signs_in_as_the_kid() {
         .assert_json(json!({
             "message": "This device isn't allowed to do that: it needs rewards:read or rewards:manage."
         }));
-    app.get("/api/me")
-        .header("accept", "application/json")
-        .await
-        .assert_status(401);
+    // The guard and the abilities without it give a guest one answer...
+    for path in ["/api/me", "/api/unguarded"] {
+        app.get(path)
+            .header("accept", "application/json")
+            .await
+            .assert_status(401)
+            .assert_json(json!({ "message": "Unauthenticated." }));
+    }
 
     // Another device of Maya's, with other abilities, and one with every ability...
     let (rewards, every) = cluster
@@ -109,8 +114,11 @@ async fn a_device_pairs_with_the_code_and_signs_in_as_the_kid() {
                 .abilities(["rewards:read"])
                 .await
                 .unwrap();
-            let rewards = Pairing::claim(&rewards.code, "TV").await.unwrap().token;
-            let every = Pairing::claim(&pairing(&maya).await.code, "Mac")
+            let rewards = Pairing::claim(&request(), &rewards.code, "TV")
+                .await
+                .unwrap()
+                .token;
+            let every = Pairing::claim(&request(), &pairing(&maya).await.code, "Mac")
                 .await
                 .unwrap()
                 .token;
@@ -173,7 +181,9 @@ async fn the_code_and_the_token_are_kept_only_as_hashes() {
                 "a pairing serializes without its hash"
             );
 
-            let paired = Pairing::claim(&new.code, "Maya's iPad").await.unwrap();
+            let paired = Pairing::claim(&request(), &new.code, "Maya's iPad")
+                .await
+                .unwrap();
             let (id, secret) = paired.token.split_once('|').unwrap();
             assert_eq!(id, paired.device.id.to_string());
             assert_eq!(secret.len(), 40);
@@ -218,12 +228,12 @@ async fn a_token_prefix_marks_new_tokens_and_old_ones_still_work() {
     .await;
     let maya = cluster.on(async || person("Maya").await).await;
     let old = cluster
-        .on(async || Pairing::claim(&pairing(&maya).await.code, "iPad").await)
+        .on(async || Pairing::claim(&request(), &pairing(&maya).await.code, "iPad").await)
         .await
         .unwrap()
         .token;
     let new = cluster.apps[1]
-        .scope(async || Pairing::claim(&pairing(&maya).await.code, "TV").await)
+        .scope(async || Pairing::claim(&request(), &pairing(&maya).await.code, "TV").await)
         .await
         .unwrap()
         .token;
@@ -263,8 +273,8 @@ async fn a_code_pairs_one_device_when_many_claim_it_at_once() {
             .race(10, |i| {
                 let code = code.clone();
                 Box::pin(async move {
-                    Pairing::claim(code, format!("device {i}"))
-                        .ip([198, 51, 100, u8::try_from(i).unwrap()].into())
+                    let from = request_from([198, 51, 100, u8::try_from(i).unwrap()]);
+                    Pairing::claim(&from, code, format!("device {i}"))
                         .await
                         .map(|paired| paired.device.id)
                 })
@@ -294,7 +304,9 @@ async fn a_code_works_until_it_expires() {
             let ten = pairing(&maya).await;
             let one = maya.pair_device().expires_in(1.minutes()).await.unwrap();
             let used = pairing(&maya).await;
-            Pairing::claim(&used.code, "first").await.unwrap();
+            Pairing::claim(&request(), &used.code, "first")
+                .await
+                .unwrap();
             (ten, one, used)
         })
         .await;
@@ -303,11 +315,11 @@ async fn a_code_works_until_it_expires() {
     cluster
         .on(async || {
             assert_eq!(
-                refusal(Pairing::claim(&one.code, "late").await),
+                refusal(Pairing::claim(&request(), &one.code, "late").await),
                 Error::InvalidCode
             );
             assert_eq!(
-                refusal(Pairing::claim(&used.code, "again").await),
+                refusal(Pairing::claim(&request(), &used.code, "again").await),
                 Error::InvalidCode
             );
         })
@@ -316,7 +328,7 @@ async fn a_code_works_until_it_expires() {
     cluster
         .on(async || {
             assert_eq!(
-                refusal(Pairing::claim(&ten.code, "late").await),
+                refusal(Pairing::claim(&request(), &ten.code, "late").await),
                 Error::InvalidCode
             );
         })
@@ -346,7 +358,7 @@ async fn a_code_works_until_it_expires() {
         .await;
     fresh.travel_to("2026-12-22T09:09:59Z");
     fresh
-        .on(async || Pairing::claim(&code, "in time").await.unwrap())
+        .on(async || Pairing::claim(&request(), &code, "in time").await.unwrap())
         .await;
 }
 
@@ -378,8 +390,7 @@ async fn claims_are_limited_per_ip_address_right_or_wrong() {
 
     cluster
         .on(async || {
-            let refused = Pairing::claim("AAAA-AAAA", "x")
-                .ip([203, 0, 113, 7].into())
+            let refused = Pairing::claim(&request_from([203, 0, 113, 7]), "AAAA-AAAA", "x")
                 .await
                 .err()
                 .unwrap();
@@ -387,14 +398,19 @@ async fn claims_are_limited_per_ip_address_right_or_wrong() {
                 refused.downcast_ref::<TooManyAttempts>().is_some(),
                 "{refused}"
             );
+            // A claim in code counts against its request's address too, so another's still works:
+            // there's no limit that everyone shares, for anyone's wrong codes to fill.
+            let leos = pairing(&person("Leo").await).await;
+            Pairing::claim(&request_from([198, 51, 100, 2]), &leos.code, "Leo's iPad")
+                .await
+                .unwrap();
             // An IPv6 /64 is one client...
             for i in 0..10_u16 {
                 let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 2, i, 0, 0, 1);
-                let _ = Pairing::claim("AAAA-AAAA", "x").ip(ip.into()).await;
+                let _ = Pairing::claim(&request_from(ip), "AAAA-AAAA", "x").await;
             }
             let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 9);
-            let refused = Pairing::claim("AAAA-AAAA", "x")
-                .ip(ip.into())
+            let refused = Pairing::claim(&request_from(ip), "AAAA-AAAA", "x")
                 .await
                 .err()
                 .unwrap();
@@ -407,13 +423,12 @@ async fn claims_are_limited_per_ip_address_right_or_wrong() {
             for network in 3..12 {
                 for _ in 0..10 {
                     let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, network, 0, 0, 0, 1);
-                    let refused = Pairing::claim("AAAA-AAAA", "x").ip(ip.into()).await;
+                    let refused = Pairing::claim(&request_from(ip), "AAAA-AAAA", "x").await;
                     assert_eq!(refusal(refused), Error::InvalidCode);
                 }
             }
             let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 12, 0, 0, 0, 1);
-            let refused = Pairing::claim("AAAA-AAAA", "x")
-                .ip(ip.into())
+            let refused = Pairing::claim(&request_from(ip), "AAAA-AAAA", "x")
                 .await
                 .err()
                 .unwrap();
@@ -433,13 +448,15 @@ async fn devices_pair_to_models_of_any_key_and_sign_in_only_as_their_own_type() 
         .on(async || {
             let maya = person("Maya").await;
             let lobby = kiosk_named("lobby").await;
-            let kid = Pairing::claim(&pairing(&maya).await.code, "iPad")
+            let kid = Pairing::claim(&request(), &pairing(&maya).await.code, "iPad")
                 .await
                 .unwrap();
             let kiosk = lobby.pair_device().await.unwrap();
             assert_eq!(kiosk.pairing.owner_type, "kiosk");
             assert_eq!(kiosk.pairing.owner_id, "lobby");
-            let kiosk = Pairing::claim(&kiosk.code, "Lobby TV").await.unwrap();
+            let kiosk = Pairing::claim(&request(), &kiosk.code, "Lobby TV")
+                .await
+                .unwrap();
 
             assert_eq!(
                 kiosk
@@ -484,8 +501,8 @@ async fn devices_pair_to_models_of_any_key_and_sign_in_only_as_their_own_type() 
     }
     cluster
         .on(async || {
-            assert_eq!(lobby.devices().count().await.unwrap(), 1);
-            assert_eq!(maya.devices().count().await.unwrap(), 1);
+            assert_eq!(lobby.devices().query().count().await.unwrap(), 1);
+            assert_eq!(maya.devices().query().count().await.unwrap(), 1);
         })
         .await;
 }
@@ -501,14 +518,14 @@ async fn a_device_or_all_of_them_can_be_signed_out() {
             let mut tokens = Vec::new();
             for name in ["iPad", "TV", "Watch"] {
                 tokens.push(
-                    Pairing::claim(&pairing(&maya).await.code, name)
+                    Pairing::claim(&request(), &pairing(&maya).await.code, name)
                         .await
                         .unwrap()
                         .token,
                 );
             }
             let leo = person("Leo").await;
-            let leo_token = Pairing::claim(&pairing(&leo).await.code, "iPad")
+            let leo_token = Pairing::claim(&request(), &pairing(&leo).await.code, "iPad")
                 .await
                 .unwrap()
                 .token;
@@ -530,18 +547,25 @@ async fn a_device_or_all_of_them_can_be_signed_out() {
     guest(tokens[0].clone()).await;
     app.get("/api/me").token(&tokens[1]).await.assert_ok();
 
+    let id = |token: &str| token.split_once('|').unwrap().0.parse::<i64>().unwrap();
     cluster
         .on(async || {
+            // One from the parent's list, by its id, which finds only Maya's...
+            let leos = maya.devices().find_or_fail(id(&leo_token)).await;
+            assert_eq!(leos.err().unwrap().status().as_u16(), 404);
+            let tv = maya.devices().find_or_fail(id(&tokens[1])).await.unwrap();
+            assert!(tv.revoke().await.unwrap());
+
             // A code shown but not yet claimed, as one a stranger read off the screen...
             let pending = pairing(&maya).await;
             let leos = pairing(&person("Leo").await).await;
-            assert_eq!(maya.revoke_devices().await.unwrap(), 2);
+            assert_eq!(maya.devices().revoke().await.unwrap(), 1);
             assert_eq!(
-                refusal(Pairing::claim(&pending.code, "stranger").await),
+                refusal(Pairing::claim(&request(), &pending.code, "stranger").await),
                 Error::InvalidCode
             );
-            Pairing::claim(&leos.code, "TV").await.unwrap();
-            assert_eq!(maya.revoke_devices().await.unwrap(), 0);
+            Pairing::claim(&request(), &leos.code, "TV").await.unwrap();
+            assert_eq!(maya.devices().revoke().await.unwrap(), 0);
             events.assert_dispatched_times::<DeviceRevoked>(3);
             events.assert_dispatched_where::<DeviceRevoked>(|revoked| revoked.device.name == "TV");
         })
@@ -562,11 +586,11 @@ async fn an_idle_device_signs_out_and_is_pruned() {
     let (maya, token, kept) = cluster
         .on(async || {
             let maya = person("Maya").await;
-            let token = Pairing::claim(&pairing(&maya).await.code, "iPad")
+            let token = Pairing::claim(&request(), &pairing(&maya).await.code, "iPad")
                 .await
                 .unwrap()
                 .token;
-            let kept = Pairing::claim(&pairing(&maya).await.code, "TV")
+            let kept = Pairing::claim(&request(), &pairing(&maya).await.code, "TV")
                 .await
                 .unwrap()
                 .token;
@@ -613,7 +637,7 @@ async fn an_idle_device_signs_out_and_is_pruned() {
             assert_eq!(db::table("device_tokens").count().await.unwrap(), 0);
             assert_eq!(db::table("device_pairings").count().await.unwrap(), 0);
             assert_eq!(
-                refusal(Pairing::claim(&pending.code, "late").await),
+                refusal(Pairing::claim(&request(), &pending.code, "late").await),
                 Error::InvalidCode
             );
         })
@@ -626,10 +650,14 @@ async fn a_malformed_or_wrong_token_is_a_guest() {
     let app = cluster.app();
     let token = cluster
         .on(async || {
-            Pairing::claim(&pairing(&person("Maya").await).await.code, "iPad")
-                .await
-                .unwrap()
-                .token
+            Pairing::claim(
+                &request(),
+                &pairing(&person("Maya").await).await.code,
+                "iPad",
+            )
+            .await
+            .unwrap()
+            .token
         })
         .await;
     let (id, secret) = token.split_once('|').unwrap();
@@ -661,9 +689,10 @@ async fn a_claim_checks_its_input_and_refuses_inside_a_transaction() {
     cluster
         .on(async || {
             let code = pairing(&person("Maya").await).await.code;
-            let refused = db::transaction(async |_| Pairing::claim(&code, "iPad").await).await;
+            let refused =
+                db::transaction(async |_| Pairing::claim(&request(), &code, "iPad").await).await;
             assert_eq!(refusal(refused), Error::InTransaction);
-            Pairing::claim(&code, "iPad").await.unwrap();
+            Pairing::claim(&request(), &code, "iPad").await.unwrap();
         })
         .await;
 }
@@ -746,6 +775,11 @@ async fn boot_names_the_setting_to_fix() {
             "hb d",
             "DEVICE_PAIRING_TOKEN_PREFIX is \"hb d\": give letters, digits, _ and -",
         ),
+        (
+            "DEVICE_PAIRING_URL",
+            "not a url",
+            "DEVICE_PAIRING_URL is \"not a url\": give a URL with its scheme",
+        ),
     ] {
         let error = boot(DevicePairingServiceProvider::new(), &[(setting, value)])
             .await
@@ -772,7 +806,7 @@ async fn the_qr_url_follows_device_pairing_url() {
             );
             #[cfg(feature = "qr")]
             {
-                let svg = new.qr_svg().unwrap();
+                let svg = new.qr_svg().unwrap().into_string();
                 assert!(svg.contains("<svg") && svg.contains("</svg>"), "{svg}");
             }
         })

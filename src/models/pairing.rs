@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 
 use laravel::db::{self, Json};
+use laravel::http::Request;
 use laravel::model::model;
 use laravel::rate_limit::{self, Limit};
 use laravel::time::{Span, Timestamp, ToSpan};
@@ -144,43 +145,46 @@ pub struct NewPairing {
 
 #[cfg(feature = "qr")]
 impl NewPairing {
-    /// The [`url`](Self::url) as an SVG QR code, at least 200 pixels square, black on white, to
-    /// put in a page as it is.
+    /// The [`url`](Self::url) as an SVG QR code, at least 200 pixels square, black on white, as
+    /// `Html` for a view's `with_html`; `.into_string()` gives the markup.
     ///
     /// ```no_run
-    /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
-    /// let svg = maya.pair_device().await?.qr_svg()?;
-    /// assert!(svg.contains("<svg"));
-    /// # Ok(()) }
+    /// use laravel::view::{View, view};
+    ///
+    /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<View> {
+    /// let pairing = maya.pair_device().await?;
+    /// Ok(view("pairing", laravel::view::data! { code => pairing.code }).with_html("qr", pairing.qr_svg()?))
+    /// # }
     /// ```
     ///
     /// # Errors
     ///
     /// Fails when the URL is too long for a QR code, which only a `DEVICE_PAIRING_URL` of
     /// thousands of characters is.
-    pub fn qr_svg(&self) -> laravel::Result<String> {
+    pub fn qr_svg(&self) -> laravel::Result<laravel::view::Html> {
         use qrcode::QrCode;
         use qrcode::render::svg;
 
         let code = QrCode::new(self.url.as_bytes()).map_err(|error| {
             laravel::abort_with(500, format!("the pairing URL can't be a QR code: {error}"))
         })?;
-        Ok(code.render::<svg::Color>().min_dimensions(200, 200).build())
+        Ok(laravel::view::Html::raw(
+            code.render::<svg::Color>().min_dimensions(200, 200).build(),
+        ))
     }
 }
 
 impl Pairing {
-    /// Claims the pairing whose code a new device sent, giving the device its own token, named
-    /// `device_name`, such as `"Maya's iPad"`. Give it the client's IP address, which the
-    /// claims a minute count against:
+    /// Claims the pairing whose code a new device sent in `request`, giving the device its own
+    /// token, named `device_name`, such as `"Maya's iPad"`. The claims a minute count against the
+    /// request's IP address, as `request.ip()` gives it:
     ///
     /// ```no_run
     /// use laravel_device_pairing::Pairing;
     ///
     /// # async fn example(request: laravel::http::Request) -> laravel::Result<()> {
-    /// let paired = Pairing::claim("K7QF-M2XD", "Maya's iPad")
+    /// let paired = Pairing::claim(&request, "K7QF-M2XD", "Maya's iPad")
     ///     .model("iPad13,1")
-    ///     .ip(request.ip())
     ///     .await?;
     ///
     /// paired.token; // "1|..", for the device's `Authorization: Bearer` header
@@ -195,15 +199,18 @@ impl Pairing {
     ///
     /// [`Error::InvalidCode`] for a code that's wrong, expired or used; the framework's
     /// `TooManyAttempts` (`429`) past `DEVICE_PAIRING_CLAIMS_PER_MINUTE` from one IP address (an
-    /// IPv6 /64, and ten times that from its /48), or from everyone without
-    /// [`ip`](PendingClaim::ip); [`Error::InTransaction`] inside a database transaction; and the
-    /// database's errors.
-    pub fn claim(code: impl Into<String>, device_name: impl Into<String>) -> PendingClaim {
+    /// IPv6 /64, and ten times that from its /48); [`Error::InTransaction`] inside a database
+    /// transaction; and the database's errors.
+    pub fn claim(
+        request: &Request,
+        code: impl Into<String>,
+        device_name: impl Into<String>,
+    ) -> PendingClaim {
         PendingClaim {
             code: code.into(),
             name: device_name.into(),
             model: None,
-            ip: None,
+            ip: request.ip(),
         }
     }
 }
@@ -214,20 +221,13 @@ pub struct PendingClaim {
     code: String,
     name: String,
     model: Option<String>,
-    ip: Option<IpAddr>,
+    ip: IpAddr,
 }
 
 impl PendingClaim {
     /// Sets the device's model, such as `"iPad13,1"`, for a list of a person's devices.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
-        self
-    }
-
-    /// Sets the client's IP address, whose claims a minute are limited. Without it, every claim
-    /// without one shares a single limit.
-    pub fn ip(mut self, ip: IpAddr) -> Self {
-        self.ip = Some(ip);
         self
     }
 }
@@ -243,11 +243,7 @@ impl IntoFuture for PendingClaim {
             }
             let config = DevicePairingConfig::current();
             let most = u32::try_from(config.claims_per_minute.max(1)).unwrap_or(u32::MAX);
-            let limits = match self.ip {
-                Some(ip) => limits(ip, most),
-                None => vec![(String::new(), most)],
-            };
-            for (client, most) in limits {
+            for (client, most) in limits(self.ip, most) {
                 let key = format!("device-pairing:claims:{client}");
                 rate_limit::attempt(&key, Limit::per_minute(most)).await??;
             }

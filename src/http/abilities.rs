@@ -3,30 +3,31 @@ use laravel::http::{Middleware, Next, Request, Response};
 use crate::http::guard::current;
 use crate::{DeviceToken, Error};
 
-/// Lets a request through only when its device token has every one of the abilities, as
-/// Sanctum's `abilities:..` middleware does. Put it after
-/// [`authenticate`](crate::authenticate):
+/// Lets a request through only when its device token has every one of the abilities: Sanctum's
+/// `CheckAbilities` (`abilities:..`) for device tokens, named apart so an app can use both. Put it
+/// after
+/// [`authenticate_device`](crate::authenticate_device):
 ///
 /// ```no_run
 /// # use laravel::routing::Router;
 /// # async fn complete() {}
-/// use laravel_device_pairing::CheckAbilities;
+/// use laravel_device_pairing::CheckDeviceAbilities;
 ///
 /// # fn routes(route: &mut Router) {
 /// route
 ///     .post("/chores/{chore}/done", complete)
-///     .middleware(CheckAbilities::new(["chores:complete"]));
+///     .middleware(CheckDeviceAbilities::new(["chores:complete"]));
 /// # }
 /// ```
 ///
 /// A token without one gets [`Error::MissingAbility`], a `403`; a request without a device token
-/// gets a `401`.
+/// gets [`Error::Unauthenticated`], a `401`.
 #[derive(Clone, Debug)]
-pub struct CheckAbilities {
+pub struct CheckDeviceAbilities {
     abilities: Vec<String>,
 }
 
-impl CheckAbilities {
+impl CheckDeviceAbilities {
     /// The middleware for these abilities.
     pub fn new<I, S>(abilities: I) -> Self
     where
@@ -39,7 +40,7 @@ impl CheckAbilities {
     }
 }
 
-impl Middleware for CheckAbilities {
+impl Middleware for CheckDeviceAbilities {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let device = current(request.extension::<DeviceToken>())?;
         if let Some(missing) = self.abilities.iter().find(|ability| device.cant(ability)) {
@@ -52,26 +53,26 @@ impl Middleware for CheckAbilities {
     }
 }
 
-/// Lets a request through when its device token has at least one of the abilities, as
-/// Sanctum's `ability:..` middleware does.
+/// Lets a request through when its device token has at least one of the abilities: Sanctum's
+/// `CheckForAnyAbility` (`ability:..`) for device tokens.
 ///
 /// ```no_run
 /// # use laravel::routing::Router;
 /// # async fn index() {}
-/// use laravel_device_pairing::CheckForAnyAbility;
+/// use laravel_device_pairing::CheckForAnyDeviceAbility;
 ///
 /// # fn routes(route: &mut Router) {
 /// route
 ///     .get("/chores", index)
-///     .middleware(CheckForAnyAbility::new(["chores:read", "chores:manage"]));
+///     .middleware(CheckForAnyDeviceAbility::new(["chores:read", "chores:manage"]));
 /// # }
 /// ```
 #[derive(Clone, Debug)]
-pub struct CheckForAnyAbility {
+pub struct CheckForAnyDeviceAbility {
     abilities: Vec<String>,
 }
 
-impl CheckForAnyAbility {
+impl CheckForAnyDeviceAbility {
     /// The middleware for these abilities.
     pub fn new<I, S>(abilities: I) -> Self
     where
@@ -84,7 +85,7 @@ impl CheckForAnyAbility {
     }
 }
 
-impl Middleware for CheckForAnyAbility {
+impl Middleware for CheckForAnyDeviceAbility {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let device = current(request.extension::<DeviceToken>())?;
         if !self.abilities.iter().any(|ability| device.can(ability)) {

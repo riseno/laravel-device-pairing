@@ -41,7 +41,7 @@ pub struct ClaimDevice {
 pub async fn claim(
     request: ValidRequest<ClaimDevice>,
 ) -> laravel::Result<(StatusCode, Json<PairedDevice>)> {
-    let mut claim = Pairing::claim(&request.code, &request.name).ip(request.request().ip());
+    let mut claim = Pairing::claim(request.request(), &request.code, &request.name);
     if let Some(model) = &request.model {
         claim = claim.model(model);
     }

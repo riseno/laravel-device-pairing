@@ -5,85 +5,77 @@ use laravel::model::Model;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{DeviceToken, Pairing, PendingPairing};
+use crate::{DeviceToken, Pairing};
 
-/// A model that devices pair to, such as a person, a household or a kiosk's location, whatever
-/// its key: an integer, a `Uuid`, a `Ulid` or a `String`. Implement it with an empty `impl`:
+/// A model's devices, from [`HasDevices::devices`](crate::HasDevices::devices): to list them,
+/// find one by its id, or sign them all out.
 ///
 /// ```no_run
-/// use laravel::model::model;
-/// use laravel::str::Uuid;
-/// use laravel_device_pairing::HasDevices;
-///
-/// #[model(table = "people")]
-/// pub struct Person {
-///     pub id: Uuid,
-///     pub name: String,
+/// # async fn example(maya: impl laravel_device_pairing::HasDevices, id: i64) -> laravel::Result<()> {
+/// for device in maya.devices().get().await? {
+///     println!("{} last used {:?}", device.name, device.last_used_at);
 /// }
-///
-/// impl HasDevices for Person {}
-///
-/// # async fn example(maya: Person) -> laravel::Result<()> {
-/// let pairing = maya.pair_device().abilities(["chores:read"]).await?;
-/// println!("show {} as a QR code", pairing.url);
+/// maya.devices().find_or_fail(id).await?.revoke().await?;   // one, by its id in that list
+/// maya.devices().revoke().await?;                          // every one
 /// # Ok(()) }
 /// ```
 ///
-/// Its devices are kept by its morph name (`person`, or `#[model(morph = "..")]`) and its key as
-/// text, as Laravel's polymorphic relations keep a model.
-pub trait HasDevices: Model {
-    /// A new pairing for this model: a short single-use code, and the URL a QR code holds, for the
-    /// new device to claim. Authorise the request first: whoever holds the code gets a device
-    /// token for this model. With the `organization` feature, make it in the model's
-    /// organization; outside any, it fails with [`Error::NoOrganization`](crate::Error::NoOrganization).
-    /// Await it as it is for every ability (`["*"]`) and `DEVICE_PAIRING_MINUTES`, or set them
-    /// first:
-    ///
-    /// ```no_run
-    /// use laravel::time::ToSpan;
-    /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
-    /// let pairing = maya
-    ///     .pair_device()
-    ///     .abilities(["chores:read", "chores:complete"])
-    ///     .expires_in(5.minutes())
-    ///     .await?;
-    ///
-    /// pairing.code; // "K7QF-M2XD", to type in
-    /// pairing.url;  // "https://example.com/pair?code=K7QFM2XD", for the QR code
-    /// # Ok(()) }
-    /// ```
-    fn pair_device(&self) -> PendingPairing {
-        PendingPairing::new(Self::META.morph, key_of(self))
+/// It has no `delete`, as Sanctum's `user.tokens()` has: deleting the rows would dispatch no
+/// [`DeviceRevoked`](crate::DeviceRevoked) and leave the model's unclaimed codes working, so
+/// [`revoke`](Self::revoke) it is.
+///
+/// ```compile_fail,E0599
+/// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
+/// maya.devices().delete().await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Devices {
+    owner_type: &'static str,
+    owner_id: String,
+}
+
+impl Devices {
+    pub(crate) const fn new(owner_type: &'static str, owner_id: String) -> Self {
+        Self {
+            owner_type,
+            owner_id,
+        }
     }
 
-    /// Its devices' tokens, as a query: `.get()`, `.count()`, or `.latest(DeviceToken::last_used_at)`.
-    ///
-    /// ```no_run
-    /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
-    /// for device in maya.devices().get().await? {
-    ///     println!("{} last used {:?}", device.name, device.last_used_at);
-    /// }
-    /// # Ok(()) }
-    /// ```
-    fn devices(&self) -> Builder<DeviceToken> {
+    /// Its devices' tokens as a query, to count, order or page them, such as
+    /// `.query().latest(DeviceToken::last_used_at)`. Sign them out with
+    /// [`revoke`](Self::revoke), not the query's `delete`.
+    pub fn query(&self) -> Builder<DeviceToken> {
         DeviceToken::query().filter(
-            DeviceToken::owner_type.eq(Self::META.morph) & DeviceToken::owner_id.eq(key_of(self)),
+            DeviceToken::owner_type.eq(self.owner_type)
+                & DeviceToken::owner_id.eq(self.owner_id.as_str()),
         )
     }
 
-    /// Signs every one of its devices out, dispatching
-    /// [`DeviceRevoked`](crate::DeviceRevoked) for each, and says how many there were. Its codes
-    /// that no device has claimed yet stop working too.
-    ///
-    /// ```no_run
-    /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
-    /// let signed_out = maya.revoke_devices().await?;
-    /// # Ok(()) }
-    /// ```
-    fn revoke_devices(&self) -> impl Future<Output = laravel::Result<u64>> + Send {
-        let pairings = Pairing::query()
-            .filter(Pairing::owner_type.eq(Self::META.morph) & Pairing::owner_id.eq(key_of(self)));
-        let devices = self.devices();
+    /// Every one of its devices, for a list with `name`, `model` and `last_used_at`.
+    pub fn get(&self) -> impl Future<Output = laravel::Result<Vec<DeviceToken>>> + Send + use<> {
+        self.query().get()
+    }
+
+    /// Its device with this id: a `404` for another model's, so a parent can't sign out another
+    /// kid's device by its id.
+    pub fn find_or_fail(
+        &self,
+        id: i64,
+    ) -> impl Future<Output = laravel::Result<DeviceToken>> + Send + use<> {
+        self.query().find_or_fail(id)
+    }
+
+    /// Signs every one of its devices out, dispatching [`DeviceRevoked`](crate::DeviceRevoked)
+    /// for each, and says how many there were. Its codes that no device has claimed yet stop
+    /// working too, so signing everything out after a code was seen leaves nothing to claim.
+    #[doc(alias = "delete")]
+    pub fn revoke(&self) -> impl Future<Output = laravel::Result<u64>> + Send + use<> {
+        let pairings = Pairing::query().filter(
+            Pairing::owner_type.eq(self.owner_type) & Pairing::owner_id.eq(self.owner_id.as_str()),
+        );
+        let devices = self.query();
         async move {
             // The codes first: a claim that spent one before has its token in the list, and one
             // after finds nothing to spend...
@@ -100,7 +92,7 @@ pub trait HasDevices: Model {
 }
 
 /// `model`'s key as the tables keep it.
-fn key_of<M: Model>(model: &M) -> String {
+pub(crate) fn key_of<M: Model>(model: &M) -> String {
     M::META.key.get(model).to_string()
 }
 

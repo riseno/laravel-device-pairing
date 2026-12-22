@@ -7,7 +7,7 @@ use laravel::config::Section;
 /// | `DEVICE_PAIRING_MINUTES` | `10` | How long a pairing code works, 1 to 1440 minutes |
 /// | `DEVICE_PAIRING_IDLE_DAYS` | `0` | Days a device token works unused; `0` is for ever |
 /// | `DEVICE_PAIRING_CLAIMS_PER_MINUTE` | `10` | Claims a minute from one IP address; an IPv6 /64 counts as one, and its /48 gets ten times as many |
-/// | `DEVICE_PAIRING_URL` | `APP_URL` with `/pair` | The page or app link a QR code opens, which gets `?code=` |
+/// | `DEVICE_PAIRING_URL` | `APP_URL` with `/pair` | The page or app link a QR code opens, with its scheme, which gets `?code=` |
 /// | `DEVICE_PAIRING_TOKEN_PREFIX` | empty | What new tokens' secrets start with, such as `hbd_`, for secret scanners |
 ///
 /// Or set them in code:
@@ -78,6 +78,39 @@ impl DevicePairingConfig {
                 self.token_prefix
             ));
         }
+        // A QR code of `not a url?code=..` opens nothing...
+        if let Some(url) = &self.url
+            && !url
+                .parse::<laravel::axum::http::Uri>()
+                .is_ok_and(|uri| uri.scheme().is_some())
+        {
+            return Err(format!(
+                "DEVICE_PAIRING_URL is {url:?}: give a URL with its scheme, such as https://example.com/pair or myapp://pair"
+            ));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_url_needs_a_scheme() {
+        let config = |url: &str| DevicePairingConfig {
+            minutes: 10,
+            idle_days: 0,
+            claims_per_minute: 10,
+            url: Some(url.to_owned()),
+            token_prefix: String::new(),
+        };
+        for url in ["https://example.com/pair", "housebell://pair?from=parent"] {
+            assert_eq!(config(url).check(), Ok(()), "{url}");
+        }
+        for url in ["not a url", "/pair", "example.com/pair", ""] {
+            let refused = config(url).check().expect_err(url);
+            assert!(refused.starts_with("DEVICE_PAIRING_URL is"), "{refused}");
+        }
     }
 }

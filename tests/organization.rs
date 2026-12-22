@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Cluster, User, base, cluster_with, refusal, user};
+use common::{Cluster, User, base, cluster_with, refusal, request, user};
 use laravel::auth::{Authenticatable, Authenticated};
 use laravel::db::Json as Column;
 use laravel::foundation::ApplicationBuilder;
@@ -95,14 +95,14 @@ fn families_app(url: &str) -> ApplicationBuilder {
                 route
                     .middleware((
                         IdentifyOrganization::guests(),
-                        laravel_device_pairing::authenticate::<Kid>(),
+                        laravel_device_pairing::authenticate_device::<Kid>(),
                     ))
                     .group(|route| {
                         route.get("/me", me);
                     });
                 route
                     .middleware((
-                        laravel_device_pairing::authenticate::<Kid>(),
+                        laravel_device_pairing::authenticate_device::<Kid>(),
                         IdentifyOrganization::guests(),
                     ))
                     .group(|route| {
@@ -196,7 +196,7 @@ async fn a_device_works_only_in_the_family_it_was_paired_in() {
     paired
         .assert_created()
         .assert_json_path("organization", smiths.slug.as_str())
-        .assert_json_path("device.organization_id", smiths.id)
+        .assert_json_missing_path("device.organization_id")
         .assert_json_path("device.owner_id", maya.id.to_string());
     let token = paired.json()["token"].as_str().unwrap().to_owned();
 
@@ -213,11 +213,17 @@ async fn a_device_works_only_in_the_family_it_was_paired_in() {
         .assert_json(&refused);
     // With no family named, laravel-organization refuses first...
     get(&app, "/api/me", &token, None).await.assert_status(404);
-    // The guard before IdentifyOrganization has no family to check against.
-    get(&app, "/api/backwards/me", &token, Some(&smiths.slug))
-        .await
-        .assert_status(403)
-        .assert_json(&refused);
+    // The guard before IdentifyOrganization has no family to check against, and says so.
+    let backwards = get(&app, "/api/backwards/me", &token, Some(&smiths.slug)).await;
+    backwards.assert_status(500);
+    assert!(
+        backwards.json()["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("put IdentifyOrganization::guests() before it on the route"),
+        "{}",
+        backwards.text()
+    );
 
     // The Joneses' kid's device in the Smiths' family...
     let leo = app
@@ -257,15 +263,14 @@ async fn a_device_works_only_in_the_family_it_was_paired_in() {
             format!("{}|stray", device.id)
         })
         .await;
-    for (path, slug) in [
-        ("/api/me", &smiths.slug),
-        ("/api/backwards/me", &smiths.slug),
-        ("/api/backwards/me", &joneses.slug),
-    ] {
-        get(&app, path, &stray, Some(slug))
+    for slug in [&smiths.slug, &joneses.slug] {
+        get(&app, "/api/me", &stray, Some(slug))
             .await
             .assert_status(403)
             .assert_json(&refused);
+        get(&app, "/api/backwards/me", &stray, Some(slug))
+            .await
+            .assert_status(500);
     }
 }
 
@@ -277,10 +282,16 @@ async fn a_familys_purge_takes_its_pairings_and_devices() {
             let smiths = family("Smiths", &user("Sam").await).await;
             let joneses = family("Joneses", &user("Alex").await).await;
             let (_, code) = kid_in(&smiths, "Maya").await;
-            let token = Pairing::claim(&code, "iPad").await.unwrap().token;
+            let token = Pairing::claim(&request(), &code, "iPad")
+                .await
+                .unwrap()
+                .token;
             kid_in(&smiths, "Ada").await;
             let (_, leo) = kid_in(&joneses, "Leo").await;
-            let leo = Pairing::claim(&leo, "tablet").await.unwrap().token;
+            let leo = Pairing::claim(&request(), &leo, "tablet")
+                .await
+                .unwrap()
+                .token;
             (smiths, joneses, token, leo)
         })
         .await;

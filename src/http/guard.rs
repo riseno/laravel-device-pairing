@@ -7,9 +7,9 @@ use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::http::Request;
 
-use crate::{DevicePairingConfig, DeviceToken, HasDevices};
+use crate::{DevicePairingConfig, DeviceToken, Error, HasDevices};
 
-/// The guard for device tokens owned by `M`, which [`authenticate`] runs: it finds the
+/// The guard for device tokens owned by `M`, which [`authenticate_device`] runs: it finds the
 /// `Authorization: Bearer` token, refuses one that's idle, another type's or, with the
 /// `organization` feature, another organization's, loads its owner, and records when it was used.
 /// Register it with [`DevicePairingServiceProvider::guard`](crate::DevicePairingServiceProvider::guard).
@@ -47,14 +47,16 @@ impl<M: HasDevices + Authenticatable> RequestGuard for DeviceGuard<M> {
         if device.owner_type != M::META.morph || device.is_idle(&DevicePairingConfig::current()) {
             return Ok(None);
         }
-        // One paired outside any organization, as before the feature was on, works in none: in a
-        // guard before IdentifyOrganization, it would pass, then work in whichever the request
-        // names...
+        // With no organization current, the guard runs before IdentifyOrganization, which would
+        // then make whichever the request names current. One paired outside any, as before the
+        // feature was on, works in none...
         #[cfg(feature = "organization")]
-        if device.organization_id == 0
-            || device.organization_id != crate::models::owner::current_organization()
-        {
-            return Err(crate::Error::OtherOrganization.into());
+        match crate::models::owner::current_organization() {
+            0 => return Err(Error::OrganizationNotIdentified.into()),
+            current if device.organization_id != current => {
+                return Err(Error::OtherOrganization.into());
+            }
+            _ => {}
         }
         let Some(owner) = device.owner::<M>().await? else {
             return Ok(None);
@@ -66,8 +68,8 @@ impl<M: HasDevices + Authenticatable> RequestGuard for DeviceGuard<M> {
 }
 
 /// The middleware that lets through only requests with a device token owned by an `M`, as
-/// `auth:sanctum` does for API tokens. On those routes `Auth<M>` is the owner, and
-/// [`CurrentDevice`] the device:
+/// `laravel_sanctum::authenticate::<User>()` (`auth:sanctum`) does for API tokens, named apart so
+/// an app can use both. On those routes `Auth<M>` is the owner, and [`CurrentDevice`] the device:
 ///
 /// ```no_run
 /// use laravel::routing::Router;
@@ -83,7 +85,7 @@ impl<M: HasDevices + Authenticatable> RequestGuard for DeviceGuard<M> {
 /// # async fn index() {}
 ///
 /// pub fn routes(route: &mut Router) {
-///     route.middleware(laravel_device_pairing::authenticate::<Person>()).group(|route| {
+///     route.middleware(laravel_device_pairing::authenticate_device::<Person>()).group(|route| {
 ///         route.get("/chores", index);
 ///     });
 /// }
@@ -92,12 +94,16 @@ impl<M: HasDevices + Authenticatable> RequestGuard for DeviceGuard<M> {
 /// A guest, or a token that's wrong, revoked, idle or another model's, gets the framework's
 /// `401`. With the `organization` feature, put `IdentifyOrganization::guests()` before it: a
 /// token works only in the organization it was paired in, and elsewhere gets
-/// [`Error::OtherOrganization`](crate::Error::OtherOrganization), a `403`.
-pub fn authenticate<M: HasDevices + Authenticatable>() -> AuthenticateVia<DeviceGuard<M>> {
+/// [`Error::OtherOrganization`], a `403`. With no organization
+/// current, as with the guard first, it fails with
+/// [`Error::OrganizationNotIdentified`], a `500` naming
+/// the fix.
+pub fn authenticate_device<M: HasDevices + Authenticatable>() -> AuthenticateVia<DeviceGuard<M>> {
     Authenticate::via::<DeviceGuard<M>>()
 }
 
-/// The device token a request came with, on a route behind [`authenticate`]; a `401` elsewhere.
+/// The device token a request came with, on a route behind [`authenticate_device`]; elsewhere
+/// [`Error::Unauthenticated`], a `401`.
 ///
 /// ```no_run
 /// use laravel::http::Json;
@@ -128,8 +134,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentDevice {
 
 /// The device the guard put on the request, or a `401`.
 pub(crate) fn current(device: Option<&DeviceToken>) -> laravel::Result<CurrentDevice> {
-    device
-        .cloned()
-        .map(CurrentDevice)
-        .ok_or_else(|| laravel::abort(401))
+    Ok(CurrentDevice(
+        device.cloned().ok_or(Error::Unauthenticated)?,
+    ))
 }

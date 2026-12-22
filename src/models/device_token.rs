@@ -7,7 +7,8 @@ use crate::{DevicePairingConfig, DeviceRevoked, HasDevices, events, secrets};
 
 /// A row of `device_tokens`: a paired device and its token, which belongs to a model of any key
 /// type by its morph name and its key as text. Only the token's SHA-256 is kept, and it isn't
-/// serialized.
+/// serialized: as JSON it's `id`, `owner_type`, `owner_id`, `name`, `model`, `abilities`,
+/// `last_used_at`, `created_at` and `updated_at`.
 #[model(table = "device_tokens")]
 pub struct DeviceToken {
     pub id: i64,
@@ -16,6 +17,8 @@ pub struct DeviceToken {
     /// That model's key, as text.
     pub owner_id: String,
     /// The organization it was paired in, `0` outside one or without the `organization` feature.
+    /// Not serialized: the device has the organization's slug from the claim.
+    #[serde(skip_serializing)]
     pub organization_id: i64,
     /// The device's name, such as `Maya's iPad`.
     pub name: String,
@@ -73,7 +76,9 @@ impl DeviceToken {
     }
 
     /// The model the device is paired to, as `M`: `None` when it's another type, or when the row
-    /// is gone.
+    /// is gone. With row-level security on `M`'s table it loads only in the device's organization,
+    /// so a [`DevicePaired`](crate::DevicePaired) listener, which runs outside any, loads it inside
+    /// `organization.execute(..)`, as the README shows.
     ///
     /// ```no_run
     /// # #[derive(Clone)] struct Person;

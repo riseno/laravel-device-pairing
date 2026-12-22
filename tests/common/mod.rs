@@ -9,14 +9,17 @@
 #![allow(dead_code, reason = "each test file uses some of these")]
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use laravel::auth::{Authenticatable, Authenticated};
+use laravel::axum::body::Body;
+use laravel::axum::extract::ConnectInfo;
 use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::http::Json;
+use laravel::http::{Json, Request};
 use laravel::model::{create, model};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -256,23 +259,27 @@ pub fn application(url: &str) -> ApplicationBuilder {
             routing.api(|route| {
                 route.post("/pair", laravel_device_pairing::claim);
                 route
-                    .middleware(laravel_device_pairing::authenticate::<Person>())
+                    .middleware(laravel_device_pairing::authenticate_device::<Person>())
                     .group(|route| {
                         route.get("/me", me);
                         route.delete("/device", sign_out);
                         route
                             .get("/chores", chores)
-                            .middleware(CheckAbilities::new(["chores:read"]));
+                            .middleware(CheckDeviceAbilities::new(["chores:read"]));
                         route
                             .get("/rewards", chores)
-                            .middleware(CheckForAnyAbility::new([
+                            .middleware(CheckForAnyDeviceAbility::new([
                                 "rewards:read",
                                 "rewards:manage",
                             ]));
                     });
+                // The abilities without the guard in front...
+                route
+                    .get("/unguarded", chores)
+                    .middleware(CheckDeviceAbilities::new(["chores:read"]));
                 route
                     .get("/kiosk", kiosk)
-                    .middleware(laravel_device_pairing::authenticate::<Kiosk>());
+                    .middleware(laravel_device_pairing::authenticate_device::<Kiosk>());
             });
         })
 }
@@ -342,6 +349,20 @@ pub async fn user(name: &str) -> User {
     })
     .await
     .unwrap()
+}
+
+/// A new device's request from `ip`, as the claim handler gets it.
+pub fn request_from(ip: impl Into<IpAddr>) -> Request {
+    let mut request = laravel::axum::http::Request::new(Body::empty());
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(ip.into(), 443)));
+    Request::from_http(request)
+}
+
+/// A new device's request, from the address a test's claims share.
+pub fn request() -> Request {
+    request_from([192, 0, 2, 1])
 }
 
 /// A pairing for `person` with every ability.

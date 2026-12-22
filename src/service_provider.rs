@@ -52,9 +52,9 @@ impl DevicePairingServiceProvider {
     }
 
     /// Registers the guard for devices paired to `M`, so
-    /// [`authenticate::<M>()`](crate::authenticate) can protect routes. Register it once for each
-    /// model devices sign in as; booting fails for two whose morph names are the same, as a device
-    /// of one would sign in as the other.
+    /// [`authenticate_device::<M>()`](crate::authenticate_device) can protect routes. Register it
+    /// once for each model devices sign in as; booting fails for two whose morph names are the
+    /// same, as a device of one would sign in as the other.
     #[must_use]
     pub fn guard<M: HasDevices + Authenticatable>(mut self) -> Self {
         self.guards.push(Guard {
