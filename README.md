@@ -1,0 +1,323 @@
+# laravel-device-pairing
+
+Pair a device to an account in Laravel Rust apps: a signed-in phone shows a QR code or a short code, and the new device gets a token of its own. For a kid's tablet, a kiosk, a TV or a second screen, with no phone number or password on it.
+
+- **Three steps.** `model.pair_device()` makes a single-use code, the device posts it to the `claim` handler, and `authenticate::<Model>()` signs its requests in as that model.
+- **Any owner.** A device belongs to any model, whatever its key: an `i64`, a `Uuid`, a `String`. A kid with a UUID and no account can have one.
+- **Safe on any number of servers.** Codes and tokens are kept only as hashes and compared in constant time; a code works once, for ten minutes, and claims are limited per IP address.
+
+## Requirements
+
+Rust 1.99, Laravel Rust 0.4 (`laravel-rust =0.4.0`), and PostgreSQL, MySQL or SQLite. The `organization` feature works with [laravel-organization](https://crates.io/crates/laravel-organization) 0.4.
+
+## Install
+
+```toml
+[dependencies]
+laravel-device-pairing = { git = "https://github.com/riseno/laravel-device-pairing" }
+```
+
+Add `features = ["organization"]` for laravel-organization, and `"qr"` for SVG QR codes.
+
+## At a glance
+
+```rust,no_run
+# use laravel::auth::Authenticatable;
+# #[laravel::model::model(table = "people")] pub struct Person { pub id: laravel::str::Uuid }
+# impl Authenticatable for Person {
+#     type Id = laravel::str::Uuid;
+#     fn auth_id(&self) -> laravel::str::Uuid { self.id }
+#     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+#     fn remember_token(&self) -> Option<&str> { None }
+# }
+# async fn chores() {}
+use laravel::http::Json;
+use laravel::routing::Router;
+use laravel_device_pairing::prelude::*;
+use laravel_device_pairing::NewPairing;
+
+impl HasDevices for Person {}   // any key: i64, Uuid, String
+// providers.add(DevicePairingServiceProvider::new().guard::<Person>());
+
+// The parent's phone: POST /people/{person}/pairing, behind your own authorization
+pub async fn store(person: Person) -> laravel::Result<Json<NewPairing>> {
+    let pairing = person.pair_device().abilities(["chores:read"]).await?;
+    Ok(Json(pairing))   // {"code": "K7QF-M2XD", "url": "https://example.com/pair?code=K7QFM2XD", "expires_at": ..}
+}
+
+pub fn routes(route: &mut Router) {
+    // The new device: {"code", "name", "model"} gets 201 {"token": "1|..", "device": {..}}
+    route.post("/devices/pair", laravel_device_pairing::claim);
+
+    // Then its own requests, with Authorization: Bearer 1|..
+    route.middleware(laravel_device_pairing::authenticate::<Person>()).group(|route| {
+        route.get("/chores", chores).middleware(CheckAbilities::new(["chores:read"]));
+        route.delete("/device", sign_out);
+    });
+}
+
+pub async fn sign_out(CurrentDevice(device): CurrentDevice) -> laravel::Result<()> {
+    device.revoke().await?;   // or person.revoke_devices() for all of them
+    Ok(())
+}
+```
+
+## Contents
+
+- [Setting up](#setting-up)
+- [Pairing a device](#pairing-a-device)
+- [Claiming the code](#claiming-the-code)
+- [Signing in as the device](#signing-in-as-the-device)
+- [Abilities](#abilities)
+- [Signing devices out](#signing-devices-out)
+- [Organizations](#organizations)
+- [Events](#events)
+- [Pruning](#pruning)
+- [Security](#security)
+- [Testing the crate](#testing-the-crate)
+
+## Setting up
+
+Register the provider in `src/app.rs` with a guard for each model devices sign in as, then run `laravel migrate` for its two tables, `device_pairings` and `device_tokens`:
+
+```rust,no_run
+# use laravel::auth::Authenticatable;
+# #[laravel::model::model(table = "people")] pub struct Person { pub id: laravel::str::Uuid }
+# impl laravel_device_pairing::HasDevices for Person {}
+# impl Authenticatable for Person {
+#     type Id = laravel::str::Uuid;
+#     fn auth_id(&self) -> laravel::str::Uuid { self.id }
+#     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+#     fn remember_token(&self) -> Option<&str> { None }
+# }
+use laravel::Application;
+use laravel_device_pairing::DevicePairingServiceProvider;
+
+let app = Application::configure().with_providers(|providers| {
+    providers.add(DevicePairingServiceProvider::new().guard::<Person>());
+});
+# let _ = app;
+```
+
+Mark the owner model with `HasDevices`. A model devices sign in as also needs `Authenticatable`, which a model without a password, such as a kid with no account, implements by hand:
+
+```rust,no_run
+use laravel::auth::Authenticatable;
+use laravel::hash::PasswordHash;
+use laravel::model::model;
+use laravel::str::Uuid;
+use laravel_device_pairing::HasDevices;
+
+#[model(table = "people")]
+pub struct Person {
+    pub id: Uuid,
+    pub name: String,
+}
+
+impl HasDevices for Person {}
+
+impl Authenticatable for Person {
+    type Id = Uuid;
+
+    fn auth_id(&self) -> Uuid {
+        self.id
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+```
+
+Keep the cache where every server sees it (`CACHE_STORE=redis` or `database`), as the claim limit lives there. Every setting is in [docs/api.md](docs/api.md#settings); booting fails, naming the setting, for one out of range.
+
+## Pairing a device
+
+`pair_device` makes a pairing for the model: a code of eight characters, which works once, for `DEVICE_PAIRING_MINUTES` (10). Whoever holds the code gets a device token for the model, so authorise the request first, as a parent's right to pair their own kid:
+
+```rust,no_run
+# async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
+use laravel::time::ToSpan;
+
+let pairing = maya
+    .pair_device()
+    .abilities(["chores:read", "chores:complete"])   // default ["*"], everything
+    .expires_in(5.minutes())                         // default DEVICE_PAIRING_MINUTES
+    .await?;
+
+pairing.code;        // "K7QF-M2XD", to type in
+pairing.url;         // "https://example.com/pair?code=K7QFM2XD", for the QR code
+pairing.expires_at;  // when it stops working
+# Ok(()) }
+```
+
+Draw `pairing.url` as a QR code on the signed-in screen; returned as JSON, it's `{"code", "url", "expires_at"}` for the app that draws it. The URL is `DEVICE_PAIRING_URL`, by default `APP_URL` with `/pair`, plus `?code=`: point it at a page or an app link, such as `myapp://pair`. With the `qr` feature, `pairing.qr_svg()?` gives the QR code as SVG.
+
+The code uses Crockford's base 32, with no I, L, O or U: case, spaces and dashes don't matter, and O, I and L read as 0, 1 and 1. Only its HMAC is kept, so `pairing.code` is the one time it's known; `NewPairing` has no `Debug`, so a log line can't hold it.
+
+## Claiming the code
+
+The new device posts the code, from the QR code or typed in, with its name and model. Mount the `claim` handler outside any guard, since the device has no token yet:
+
+```rust,no_run
+# use laravel::routing::Router;
+# fn routes(route: &mut Router) {
+// {"code": "K7QF-M2XD", "name": "Maya's iPad", "model": "iPad13,1"}
+route.post("/devices/pair", laravel_device_pairing::claim);
+# }
+```
+
+It answers `201` with `{"token": "1|..", "device": {..}}`: the device keeps the token and sends it as `Authorization: Bearer 1|..`. Only the token's SHA-256 is kept, so this is the one time it's known. A wrong, expired or used code is a `422` (`Error::InvalidCode`); more than `DEVICE_PAIRING_CLAIMS_PER_MINUTE` (10) from one IP address is a `429` with `Retry-After`, right code or not.
+
+To answer with more, such as the person's name, write the handler yourself:
+
+```rust,no_run
+use laravel::http::{Json, StatusCode};
+use laravel::validation::ValidRequest;
+use laravel_device_pairing::{ClaimDevice, PairedDevice, Pairing};
+
+pub async fn claim(request: ValidRequest<ClaimDevice>) -> laravel::Result<(StatusCode, Json<PairedDevice>)> {
+    let paired = Pairing::claim(&request.code, &request.name)
+        .ip(request.request().ip())
+        .await?;
+    Ok((StatusCode::CREATED, Json(paired)))
+}
+```
+
+Give `.ip(..)` the client's address, as `request.ip()` is once you trust your load balancer; without it, every claim shares one limit. Call it outside any database transaction, whose rollback would undo the count: inside one it refuses with `Error::InTransaction`. Two devices that claim one code at the same moment, on any servers, get one token between them; the other gets `InvalidCode`, as a used code does.
+
+## Signing in as the device
+
+`authenticate::<M>()` is the guard's middleware, as `auth:sanctum` is Sanctum's. It lets through requests whose token belongs to an `M`, and gives the handler the owner and the device:
+
+```rust,no_run
+# use laravel::auth::Authenticatable;
+# #[laravel::model::model(table = "people")] pub struct Person { pub id: laravel::str::Uuid, pub name: String }
+# impl laravel_device_pairing::HasDevices for Person {}
+# impl Authenticatable for Person {
+#     type Id = laravel::str::Uuid;
+#     fn auth_id(&self) -> laravel::str::Uuid { self.id }
+#     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+#     fn remember_token(&self) -> Option<&str> { None }
+# }
+use laravel::auth::Authenticated;
+use laravel_device_pairing::CurrentDevice;
+
+// behind laravel_device_pairing::authenticate::<Person>()
+pub async fn show(Authenticated(maya): Authenticated<Person>, CurrentDevice(device): CurrentDevice) -> String {
+    format!("{} on {}", maya.name, device.name)
+}
+```
+
+It runs beside the app's own user guard, such as Sanctum's for parents: a kid's token never passes `laravel_sanctum::authenticate::<User>()`, and a parent's never passes this one. A token that's wrong, revoked, another model's, or unused for `DEVICE_PAIRING_IDLE_DAYS` (when set) gets a `401`. `last_used_at` is written at most once a minute.
+
+## Abilities
+
+A device's token has the abilities its pairing gave, `["*"]` for everything. Check them on routes behind the guard, as Sanctum's `abilities:` and `ability:` middleware do, or in code:
+
+```rust,no_run
+# use laravel::routing::Router;
+# async fn index() {}
+# async fn complete() {}
+# fn routes(route: &mut Router, device: laravel_device_pairing::DeviceToken) {
+use laravel_device_pairing::{CheckAbilities, CheckForAnyAbility};
+
+route.get("/chores", index).middleware(CheckForAnyAbility::new(["chores:read", "chores:manage"]));
+route.post("/chores/{chore}/done", complete).middleware(CheckAbilities::new(["chores:complete"]));
+
+if device.can("chores:complete") { /* .. */ }
+# }
+```
+
+A token without them gets a `403`, `Error::MissingAbility`.
+
+## Signing devices out
+
+```rust,no_run
+# async fn example(maya: impl laravel_device_pairing::HasDevices, device: laravel_device_pairing::DeviceToken) -> laravel::Result<()> {
+device.revoke().await?;              // this one
+maya.revoke_devices().await?;        // all of Maya's, which says how many
+maya.devices().get().await?;         // the ones left, for a list with name, model and last_used_at
+# Ok(()) }
+```
+
+Each revoked device dispatches `DeviceRevoked`. Revoke a model's devices before deleting it; a device whose owner is gone signs in as no one.
+
+## Organizations
+
+With the `organization` feature, a pairing and its device keep the organization that was current when the pairing was made, and the device works only in that organization. Put `IdentifyOrganization::guests()` before the guard, so the organization is current when it checks:
+
+```rust,no_run
+# #[cfg(feature = "organization")] mod example {
+# use laravel::auth::Authenticatable;
+# #[laravel_organization::belongs_to_organization]
+# #[laravel::model::model(table = "people")] pub struct Person { pub id: laravel::str::Uuid, pub organization_id: i64 }
+# impl laravel_device_pairing::HasDevices for Person {}
+# impl Authenticatable for Person {
+#     type Id = laravel::str::Uuid;
+#     fn auth_id(&self) -> laravel::str::Uuid { self.id }
+#     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+#     fn remember_token(&self) -> Option<&str> { None }
+# }
+# async fn chores() {}
+use laravel::routing::Router;
+use laravel_organization::IdentifyOrganization;
+
+pub fn routes(route: &mut Router) {
+    route.post("/devices/pair", laravel_device_pairing::claim);   // outside, as the code names it
+
+    route
+        .middleware((IdentifyOrganization::guests(), laravel_device_pairing::authenticate::<Person>()))
+        .group(|route| {
+            route.get("/chores", chores);
+        });
+}
+# }
+```
+
+The claim answers with `"organization"`, the slug the device sends in the `X-Organization` header (or whatever resolver the app uses). A token used for another organization, or on a route with none, gets a `403`, `Error::OtherOrganization`. With [row-level security](https://docs.rs/laravel-organization/latest/laravel_organization/rls/) on the owner's table, the guard loads the owner inside the request's organization, so it reaches only that family's people. The package's two tables have no row-level security, like Sanctum's: the claim and the guard read them before the organization is known. An organization's purge deletes its pairings and devices.
+
+## Events
+
+`DevicePaired` when a device claims a code, and `DeviceRevoked` when one is signed out, each with the `DeviceToken`. A listener's error is reported, not returned, so it never fails the claim or the sign-out.
+
+```rust,no_run
+use laravel::event::{Event, listener};
+use laravel_device_pairing::DevicePaired;
+
+#[listener]
+pub async fn tell_the_parents(event: Event<DevicePaired>) -> laravel::Result<()> {
+    println!("{} paired to {} {}", event.device.name, event.device.owner_type, event.device.owner_id);
+    Ok(())
+}
+```
+
+## Pruning
+
+`device-pairing:prune` runs hourly from the provider: it deletes expired pairings and, with `DEVICE_PAIRING_IDLE_DAYS` set, device tokens unused that long.
+
+## Security
+
+- **What's kept.** A pairing is the HMAC-SHA256 of its code under `APP_KEY` (so a copy of the database doesn't give the codes back, as hashing every 40-bit code would), whose model it's for and with what abilities, until it's claimed or pruned. Codes keep working across an `APP_PREVIOUS_KEYS` rotation. A device token is the SHA-256 of its 40-character secret: not keyed, so rotating `APP_KEY` signs no device out.
+- **Codes.** Eight characters from the operating system's randomness (40 bits), ten minutes, once. A claim looks the code up by its HMAC and compares it in constant time; then one `DELETE` spends it, so of claims at once on several servers only one finds the row. The limit is a compare-and-swap in the shared cache, counted before the code is checked, IPv6 by /64.
+- **Tokens.** `{id}|{secret}`, found by the id and compared with the stored hash in constant time. Neither the code nor the token is in a `Debug`, an error or a log line.
+
+## Testing the crate
+
+`cargo test --features laravel/database-sqlite` runs everything on SQLite. To run on PostgreSQL or MySQL, start one and point `TEST_DATABASE_URL` at it; each test creates and drops its own database there:
+
+```sh
+docker run -d --name dp-pg -e POSTGRES_PASSWORD=password -p 57177:5432 postgres:16
+TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:57177/device_pairing \
+  cargo test --all-features --features laravel/database-postgres --lib --tests
+
+docker run -d --name dp-mysql -e MYSQL_ROOT_PASSWORD=password -p 34177:3306 mysql:8.4
+TEST_DATABASE_URL=mysql://root:password@127.0.0.1:34177/device_pairing \
+  cargo test --all-features --features laravel/database-mysql --lib --tests
+```
+
+On PostgreSQL, `tests/organization.rs` connects as a role without `BYPASSRLS`, with row-level security required.

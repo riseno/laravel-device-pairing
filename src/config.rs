@@ -1,0 +1,66 @@
+use laravel::config::Section;
+
+/// The package's settings, read from the environment when the application starts:
+///
+/// | Variable | Default | What it sets |
+/// | --- | --- | --- |
+/// | `DEVICE_PAIRING_MINUTES` | `10` | How long a pairing code works, 1 to 1440 minutes |
+/// | `DEVICE_PAIRING_IDLE_DAYS` | `0` | Days a device token works unused; `0` is for ever |
+/// | `DEVICE_PAIRING_CLAIMS_PER_MINUTE` | `10` | Claims a minute from one IP address; an IPv6 /64 counts as one |
+/// | `DEVICE_PAIRING_URL` | `APP_URL` with `/pair` | The page or app link a QR code opens, which gets `?code=` |
+///
+/// Or set them in code:
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel_device_pairing::DevicePairingConfig;
+///
+/// let app = Application::configure().with_config(|config, _| {
+///     let pairing = config.section_mut::<DevicePairingConfig>();
+///     pairing.idle_days = 180;
+///     pairing.url = Some("housebell://pair".to_owned());
+/// });
+/// # let _ = app;
+/// ```
+#[derive(Clone, Debug, Section)]
+#[non_exhaustive]
+pub struct DevicePairingConfig {
+    /// How many minutes a pairing code works, unless `.expires_in(..)` says otherwise.
+    #[env("DEVICE_PAIRING_MINUTES", default = 10)]
+    pub minutes: i64,
+    /// How many days a device token keeps working without being used; `0` keeps it for ever.
+    #[env("DEVICE_PAIRING_IDLE_DAYS", default = 0)]
+    pub idle_days: i64,
+    /// How many claims one IP address may make a minute, right or wrong.
+    #[env("DEVICE_PAIRING_CLAIMS_PER_MINUTE", default = 10)]
+    pub claims_per_minute: i64,
+    /// The page or app link that a pairing's QR code opens, such as `https://example.com/pair` or
+    /// `myapp://pair`; `?code=` is added to it. `None` is `APP_URL` with `/pair`.
+    #[env("DEVICE_PAIRING_URL")]
+    pub url: Option<String>,
+}
+
+impl DevicePairingConfig {
+    pub(crate) fn current() -> Self {
+        laravel::config().section::<Self>().clone()
+    }
+
+    /// The message that names the setting that's out of range, if any.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for (setting, value, least, most) in [
+            ("DEVICE_PAIRING_MINUTES", self.minutes, 1, 1_440),
+            ("DEVICE_PAIRING_IDLE_DAYS", self.idle_days, 0, 36_500),
+            (
+                "DEVICE_PAIRING_CLAIMS_PER_MINUTE",
+                self.claims_per_minute,
+                1,
+                10_000,
+            ),
+        ] {
+            if !(least..=most).contains(&value) {
+                return Err(format!("{setting} is {value}: give {least} to {most}"));
+            }
+        }
+        Ok(())
+    }
+}

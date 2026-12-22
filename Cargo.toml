@@ -1,0 +1,45 @@
+[package]
+name = "laravel-device-pairing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Pair a device to an account in Laravel Rust: a short single-use code or QR from a signed-in phone, a device token for the new device, owned by any model whatever its key, with a guard, abilities and an organization check."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-device-pairing"
+homepage = "https://packages.atomesh.io/packages/laravel-device-pairing"
+keywords = ["laravel", "pairing", "qr-code", "authentication", "device"]
+categories = ["web-programming", "authentication"]
+exclude = [".env", "*.sqlite*"]
+# Until the first release.
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["organization", "qr", "laravel/database-sqlite"]
+
+[features]
+default = []
+# laravel-organization 0.4: a pairing and its device token keep the current organization, and a
+# token works only in it.
+organization = ["dep:laravel-organization"]
+# `NewPairing::qr_svg()`: the pairing's URL as an SVG QR code.
+qr = ["dep:qrcode"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
+laravel-organization = { version = "0.4", optional = true }
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"], optional = true }
+# The rest are already in laravel-rust's dependency tree.
+getrandom = "0.4"
+hex = "0.4"
+hmac = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
