@@ -34,7 +34,8 @@ pub struct Pairing {
 }
 
 /// A pairing being made by [`HasDevices::pair_device`](crate::HasDevices::pair_device). Await it
-/// to store it.
+/// to store it; with the `organization` feature, outside any organization that fails with
+/// [`Error::NoOrganization`].
 #[must_use = "a pairing is only made when awaited"]
 pub struct PendingPairing {
     owner_type: &'static str,
@@ -63,8 +64,8 @@ impl PendingPairing {
         self
     }
 
-    /// Sets how long the code works, such as `5.minutes()`. The default is
-    /// `DEVICE_PAIRING_MINUTES`, 10.
+    /// Sets how long the code works, such as `5.minutes()`: 1 to 1440 minutes, as
+    /// `DEVICE_PAIRING_MINUTES`, its default; awaiting it fails with a `500` otherwise.
     pub fn expires_in(mut self, lifetime: Span) -> Self {
         self.expires_in = Some(lifetime);
         self
@@ -78,15 +79,28 @@ impl IntoFuture for PendingPairing {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let config = DevicePairingConfig::current();
-            let code = secrets::random_code()?;
+            let organization = current_organization();
+            if cfg!(feature = "organization") && organization == 0 {
+                return Err(Error::NoOrganization.into());
+            }
             let lifetime = self.expires_in.unwrap_or(config.minutes.minutes());
+            let now = laravel::now();
+            let expires_at = now.checked_add(lifetime)?.timestamp();
+            // As DEVICE_PAIRING_MINUTES: a code that works for longer is guessed for longer...
+            if !(60..=86_400).contains(&expires_at.duration_since(now.timestamp()).as_secs()) {
+                return Err(laravel::abort_with(
+                    500,
+                    format!("expires_in is {lifetime:#}: give 1 to 1440 minutes"),
+                ));
+            }
+            let code = secrets::random_code()?;
             let pairing = Pairing::create()
                 .owner_type(self.owner_type)
                 .owner_id(self.owner_id)
-                .organization_id(current_organization())
+                .organization_id(organization)
                 .code_hash(secrets::digests(&code)?.remove(0))
                 .abilities(Json(self.abilities))
-                .expires_at(laravel::now().checked_add(lifetime)?.timestamp())
+                .expires_at(expires_at)
                 .await?;
             Ok(NewPairing {
                 url: url(&config, &code),
@@ -180,9 +194,10 @@ impl Pairing {
     /// # Errors
     ///
     /// [`Error::InvalidCode`] for a code that's wrong, expired or used; the framework's
-    /// `TooManyAttempts` (`429`) past `DEVICE_PAIRING_CLAIMS_PER_MINUTE` from one IP address, or
-    /// from everyone without [`ip`](PendingClaim::ip); [`Error::InTransaction`] inside a database
-    /// transaction; and the database's errors.
+    /// `TooManyAttempts` (`429`) past `DEVICE_PAIRING_CLAIMS_PER_MINUTE` from one IP address (an
+    /// IPv6 /64, and ten times that from its /48), or from everyone without
+    /// [`ip`](PendingClaim::ip); [`Error::InTransaction`] inside a database transaction; and the
+    /// database's errors.
     pub fn claim(code: impl Into<String>, device_name: impl Into<String>) -> PendingClaim {
         PendingClaim {
             code: code.into(),
@@ -227,12 +242,15 @@ impl IntoFuture for PendingClaim {
                 return Err(Error::InTransaction.into());
             }
             let config = DevicePairingConfig::current();
-            let key = match self.ip {
-                Some(ip) => format!("device-pairing:claims:{}", network(ip)),
-                None => "device-pairing:claims".to_owned(),
-            };
             let most = u32::try_from(config.claims_per_minute.max(1)).unwrap_or(u32::MAX);
-            rate_limit::attempt(&key, Limit::per_minute(most)).await??;
+            let limits = match self.ip {
+                Some(ip) => limits(ip, most),
+                None => vec![(String::new(), most)],
+            };
+            for (client, most) in limits {
+                let key = format!("device-pairing:claims:{client}");
+                rate_limit::attempt(&key, Limit::per_minute(most)).await??;
+            }
 
             let code = secrets::typed(&self.code).ok_or(Error::InvalidCode)?;
             let digests = secrets::digests(&code)?;
@@ -248,7 +266,10 @@ impl IntoFuture for PendingClaim {
                 })
                 .ok_or(Error::InvalidCode)?;
 
-            let secret = secrets::random_token();
+            // Before the code is spent, so a failure here leaves it to claim again...
+            #[cfg(feature = "organization")]
+            let organization = slug(waiting.organization_id).await?;
+            let secret = secrets::random_token(&config.token_prefix);
             let device = db::transaction(async |_| {
                 // The one `DELETE` that spends the code: of claims at the same moment, one finds
                 // the row...
@@ -278,7 +299,7 @@ impl IntoFuture for PendingClaim {
             Ok(PairedDevice {
                 token: format!("{}|{secret}", device.id),
                 #[cfg(feature = "organization")]
-                organization: slug(device.organization_id).await?,
+                organization,
                 device,
             })
         })
@@ -300,14 +321,19 @@ async fn slug(id: i64) -> laravel::Result<Option<String>> {
     Ok(organization.map(|organization| organization.slug))
 }
 
-/// What one client is, for its limit: an IPv4 address (also written as IPv6,
-/// `::ffff:203.0.113.7`), or an IPv6 address's /64, which one home or phone is usually given whole.
-fn network(ip: IpAddr) -> String {
+/// The limits a claim from `ip` counts against, each with its claims a minute: an IPv4 address
+/// (also written as IPv6, `::ffff:203.0.113.7`) at `most`; or an IPv6 address's /64, which one
+/// home or phone is usually given whole, at `most`, and its /48 at ten times that, as a tunnel
+/// broker gives anyone a /48 of 65,536 /64s.
+fn limits(ip: IpAddr, most: u32) -> Vec<(String, u32)> {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V4(ip) => vec![(ip.to_string(), most)],
         IpAddr::V6(ip) => {
             let [a, b, c, d, ..] = ip.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+            vec![
+                (format!("{a:x}:{b:x}:{c:x}:{d:x}::/64"), most),
+                (format!("{a:x}:{b:x}:{c:x}::/48"), most.saturating_mul(10)),
+            ]
         }
     }
 }
@@ -334,12 +360,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_ipv6_network_counts_as_one_client() {
-        let ip = |text: &str| network(text.parse().unwrap());
-        assert_eq!(ip("203.0.113.7"), "203.0.113.7");
-        assert_eq!(ip("::ffff:203.0.113.7"), "203.0.113.7");
-        assert_eq!(ip("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+    fn an_ipv6_network_counts_as_one_client_and_its_48_as_ten() {
+        let ip = |text: &str| limits(text.parse().unwrap(), 10);
+        let one = |client: &str, most| (client.to_owned(), most);
+        assert_eq!(ip("203.0.113.7"), [one("203.0.113.7", 10)]);
+        assert_eq!(ip("::ffff:203.0.113.7"), [one("203.0.113.7", 10)]);
+        assert_eq!(
+            ip("2001:db8:1:2:aaaa::1"),
+            [one("2001:db8:1:2::/64", 10), one("2001:db8:1::/48", 100)]
+        );
         assert_eq!(ip("2001:db8:1:2:aaaa::1"), ip("2001:db8:1:2:ffff::9"));
-        assert_ne!(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
+        assert_ne!(ip("2001:db8:1:2::1")[0], ip("2001:db8:1:3::1")[0]);
+        assert_eq!(ip("2001:db8:1:2::1")[1], ip("2001:db8:1:3::1")[1]);
     }
 }

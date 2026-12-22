@@ -137,7 +137,7 @@ Keep the cache where every server sees it (`CACHE_STORE=redis` or `database`), a
 
 ## Pairing a device
 
-`pair_device` makes a pairing for the model: a code of eight characters, which works once, for `DEVICE_PAIRING_MINUTES` (10). Whoever holds the code gets a device token for the model, so authorise the request first, as a parent's right to pair their own kid:
+`pair_device` makes a pairing for the model: a code of eight characters, which works once, for `DEVICE_PAIRING_MINUTES` (10). Whoever holds the code gets a device token for the model, so authorise the request first, as a parent's right to pair their own kid, and choose the abilities in code, not from the request:
 
 ```rust,no_run
 # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
@@ -146,7 +146,7 @@ use laravel::time::ToSpan;
 let pairing = maya
     .pair_device()
     .abilities(["chores:read", "chores:complete"])   // default ["*"], everything
-    .expires_in(5.minutes())                         // default DEVICE_PAIRING_MINUTES
+    .expires_in(5.minutes())                         // 1 to 1440 minutes; default DEVICE_PAIRING_MINUTES
     .await?;
 
 pairing.code;        // "K7QF-M2XD", to type in
@@ -171,7 +171,7 @@ route.post("/devices/pair", laravel_device_pairing::claim);
 # }
 ```
 
-It answers `201` with `{"token": "1|..", "device": {..}}`: the device keeps the token and sends it as `Authorization: Bearer 1|..`. Only the token's SHA-256 is kept, so this is the one time it's known. A wrong, expired or used code is a `422` (`Error::InvalidCode`); more than `DEVICE_PAIRING_CLAIMS_PER_MINUTE` (10) from one IP address is a `429` with `Retry-After`, right code or not.
+It answers `201` with `{"token": "1|..", "device": {..}}`: the device keeps the token and sends it as `Authorization: Bearer 1|..`. Only the token's SHA-256 is kept, so this is the one time it's known. Set `DEVICE_PAIRING_TOKEN_PREFIX`, such as `hbd_`, and new tokens' secrets start with it (`1|hbd_..`), for secret scanners such as GitHub's to know; tokens made before keep working. A wrong, expired or used code is a `422` (`Error::InvalidCode`); more than `DEVICE_PAIRING_CLAIMS_PER_MINUTE` (10) from one IP address is a `429` with `Retry-After`, right code or not. An IPv6 /64 counts as one address, and its /48, which a tunnel broker gives anyone, gets ten times as many.
 
 To answer with more, such as the person's name, write the handler yourself:
 
@@ -245,11 +245,11 @@ maya.devices().get().await?;         // the ones left, for a list with name, mod
 # Ok(()) }
 ```
 
-Each revoked device dispatches `DeviceRevoked`. Revoke a model's devices before deleting it; a device whose owner is gone signs in as no one.
+Each revoked device dispatches `DeviceRevoked`. `revoke_devices` cancels the model's codes that no device has claimed yet too, so signing everything out after a code was seen leaves nothing to claim. Revoke a model's devices before deleting it, or when it moves to another organization: a device whose owner is gone signs in as no one, until another model gets the same key, such as a kiosk named `lobby` again.
 
 ## Organizations
 
-With the `organization` feature, a pairing and its device keep the organization that was current when the pairing was made, and the device works only in that organization. Put `IdentifyOrganization::guests()` before the guard, so the organization is current when it checks:
+With the `organization` feature, a pairing and its device keep the organization that was current when the pairing was made, and the device works only in that organization. Make pairings on a route behind `IdentifyOrganization`, in the model's organization: outside any, `pair_device` fails with `Error::NoOrganization`. Put `IdentifyOrganization::guests()` before the guard, once, so the organization is current when it checks:
 
 ```rust,no_run
 # #[cfg(feature = "organization")] mod example {
@@ -279,7 +279,7 @@ pub fn routes(route: &mut Router) {
 # }
 ```
 
-The claim answers with `"organization"`, the slug the device sends in the `X-Organization` header (or whatever resolver the app uses). A token used for another organization, or on a route with none, gets a `403`, `Error::OtherOrganization`. With [row-level security](https://docs.rs/laravel-organization/latest/laravel_organization/rls/) on the owner's table, the guard loads the owner inside the request's organization, so it reaches only that family's people. The package's two tables have no row-level security, like Sanctum's: the claim and the guard read them before the organization is known. An organization's purge deletes its pairings and devices.
+The claim answers with `"organization"`, the slug the device sends in the `X-Organization` header (or whatever resolver the app uses). A token used for another organization, or on a route with none, gets a `403`, `Error::OtherOrganization`, as does a device paired outside any organization, such as before the feature was on: with the guard first, it would pass, and then work in whichever organization the request named. With [row-level security](https://docs.rs/laravel-organization/latest/laravel_organization/rls/) on the owner's table, the guard loads the owner inside the request's organization, so it reaches only that family's people. The package's two tables have no row-level security, like Sanctum's: the claim and the guard read them before the organization is known. An organization's purge deletes its pairings and devices.
 
 ## Events
 
@@ -302,22 +302,26 @@ pub async fn tell_the_parents(event: Event<DevicePaired>) -> laravel::Result<()>
 
 ## Security
 
-- **What's kept.** A pairing is the HMAC-SHA256 of its code under `APP_KEY` (so a copy of the database doesn't give the codes back, as hashing every 40-bit code would), whose model it's for and with what abilities, until it's claimed or pruned. Codes keep working across an `APP_PREVIOUS_KEYS` rotation. A device token is the SHA-256 of its 40-character secret: not keyed, so rotating `APP_KEY` signs no device out.
-- **Codes.** Eight characters from the operating system's randomness (40 bits), ten minutes, once. A claim looks the code up by its HMAC and compares it in constant time; then one `DELETE` spends it, so of claims at once on several servers only one finds the row. The limit is a compare-and-swap in the shared cache, counted before the code is checked, IPv6 by /64.
-- **Tokens.** `{id}|{secret}`, found by the id and compared with the stored hash in constant time. Neither the code nor the token is in a `Debug`, an error or a log line.
+- **What's kept.** A pairing is the HMAC-SHA256 of its code under `APP_KEY` (so a copy of the database doesn't give the codes back, as hashing every 40-bit code would), whose model it's for and with what abilities, until it's claimed or pruned. Codes keep working across an `APP_PREVIOUS_KEYS` rotation. A device token is the SHA-256 of its secret, 40 characters after any prefix: not keyed, so rotating `APP_KEY` signs no device out.
+- **Codes.** Eight characters from the operating system's randomness (40 bits), ten minutes, once. A claim looks the code up by its HMAC and compares it in constant time; then one `DELETE` spends it, so of claims at once on several servers only one finds the row. The limit is a compare-and-swap in the shared cache, counted before the code is checked, IPv6 by /64 and by /48.
+- **Guessing from many addresses.** Each address gets `DEVICE_PAIRING_CLAIMS_PER_MINUTE` guesses a minute, and an IPv6 /48 ten times that. A guess matches each code waiting at that moment with a chance of one in 2^40, about a trillion, so what the limit can't hold back is a botnet guessing from many thousands of addresses for days: watch the rate of `422`s, and keep `.expires_in(..)` short.
+- **Tokens.** `{id}|{secret}`, the secret starting with `DEVICE_PAIRING_TOKEN_PREFIX` when it's set, found by the id and compared with the stored hash in constant time. Neither the code nor the token is in the package's `Debug`s, errors or log lines; the framework's `Request` prints its input in its `Debug`, a claim's code too.
+- **Your part.** Authorise the pairing request for the model, as `Scoped<Person>` with the parent's role does, and choose the abilities in code; whoever holds the code gets them. A device's `name` and `model` are its own words: escape them where you show them. Give each model devices sign in as its own morph name: booting fails when two guards' models share one, as a device of one would sign in as the other.
 
 ## Testing the crate
 
-`cargo test --features laravel/database-sqlite` runs everything on SQLite. To run on PostgreSQL or MySQL, start one and point `TEST_DATABASE_URL` at it; each test creates and drops its own database there:
+With the `organization` feature every device is in an organization, so `tests/pairing.rs` runs without it and `tests/organization.rs` with it: `cargo test --features qr,laravel/database-sqlite` and `cargo test --all-features --features laravel/database-sqlite` run everything on SQLite. To run on PostgreSQL or MySQL, start one and point `TEST_DATABASE_URL` at it; each test creates and drops its own database there:
 
 ```sh
 docker run -d --name dp-pg -e POSTGRES_PASSWORD=password -p 57177:5432 postgres:16
-TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:57177/device_pairing \
-  cargo test --all-features --features laravel/database-postgres --lib --tests
+export TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:57177/device_pairing
+cargo test --features qr,laravel/database-postgres --lib --tests
+cargo test --all-features --features laravel/database-postgres --lib --tests
 
 docker run -d --name dp-mysql -e MYSQL_ROOT_PASSWORD=password -p 34177:3306 mysql:8.4
-TEST_DATABASE_URL=mysql://root:password@127.0.0.1:34177/device_pairing \
-  cargo test --all-features --features laravel/database-mysql --lib --tests
+export TEST_DATABASE_URL=mysql://root:password@127.0.0.1:34177/device_pairing
+cargo test --features qr,laravel/database-mysql --lib --tests
+cargo test --all-features --features laravel/database-mysql --lib --tests
 ```
 
 On PostgreSQL, `tests/organization.rs` connects as a role without `BYPASSRLS`, with row-level security required.

@@ -61,9 +61,10 @@ pub(crate) fn digests(code: &str) -> laravel::Result<Vec<String>> {
         .collect())
 }
 
-/// A new device token's secret: 40 letters and digits, about 238 bits.
-pub(crate) fn random_token() -> String {
-    laravel::str::random(40)
+/// A new device token's secret: `prefix`, as `DEVICE_PAIRING_TOKEN_PREFIX` gives it, then 40
+/// letters and digits, about 238 bits.
+pub(crate) fn random_token(prefix: &str) -> String {
+    format!("{prefix}{}", laravel::str::random(40))
 }
 
 /// The SHA-256 of a token's secret, in hex: what's stored. It isn't keyed, so rotating `APP_KEY`

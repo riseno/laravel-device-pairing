@@ -5,7 +5,7 @@ use laravel::model::Model;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{DeviceToken, PendingPairing};
+use crate::{DeviceToken, Pairing, PendingPairing};
 
 /// A model that devices pair to, such as a person, a household or a kiosk's location, whatever
 /// its key: an integer, a `Uuid`, a `Ulid` or a `String`. Implement it with an empty `impl`:
@@ -34,8 +34,10 @@ use crate::{DeviceToken, PendingPairing};
 pub trait HasDevices: Model {
     /// A new pairing for this model: a short single-use code, and the URL a QR code holds, for the
     /// new device to claim. Authorise the request first: whoever holds the code gets a device
-    /// token for this model. Await it as it is for every ability (`["*"]`) and
-    /// `DEVICE_PAIRING_MINUTES`, or set them first:
+    /// token for this model. With the `organization` feature, make it in the model's
+    /// organization; outside any, it fails with [`Error::NoOrganization`](crate::Error::NoOrganization).
+    /// Await it as it is for every ability (`["*"]`) and `DEVICE_PAIRING_MINUTES`, or set them
+    /// first:
     ///
     /// ```no_run
     /// use laravel::time::ToSpan;
@@ -70,7 +72,8 @@ pub trait HasDevices: Model {
     }
 
     /// Signs every one of its devices out, dispatching
-    /// [`DeviceRevoked`](crate::DeviceRevoked) for each, and says how many there were.
+    /// [`DeviceRevoked`](crate::DeviceRevoked) for each, and says how many there were. Its codes
+    /// that no device has claimed yet stop working too.
     ///
     /// ```no_run
     /// # async fn example(maya: impl laravel_device_pairing::HasDevices) -> laravel::Result<()> {
@@ -78,8 +81,13 @@ pub trait HasDevices: Model {
     /// # Ok(()) }
     /// ```
     fn revoke_devices(&self) -> impl Future<Output = laravel::Result<u64>> + Send {
+        let pairings = Pairing::query()
+            .filter(Pairing::owner_type.eq(Self::META.morph) & Pairing::owner_id.eq(key_of(self)));
         let devices = self.devices();
         async move {
+            // The codes first: a claim that spent one before has its token in the list, and one
+            // after finds nothing to spend...
+            pairings.delete().await?;
             let mut revoked = 0;
             for device in devices.get().await? {
                 if device.revoke().await? {

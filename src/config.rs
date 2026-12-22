@@ -6,8 +6,9 @@ use laravel::config::Section;
 /// | --- | --- | --- |
 /// | `DEVICE_PAIRING_MINUTES` | `10` | How long a pairing code works, 1 to 1440 minutes |
 /// | `DEVICE_PAIRING_IDLE_DAYS` | `0` | Days a device token works unused; `0` is for ever |
-/// | `DEVICE_PAIRING_CLAIMS_PER_MINUTE` | `10` | Claims a minute from one IP address; an IPv6 /64 counts as one |
+/// | `DEVICE_PAIRING_CLAIMS_PER_MINUTE` | `10` | Claims a minute from one IP address; an IPv6 /64 counts as one, and its /48 gets ten times as many |
 /// | `DEVICE_PAIRING_URL` | `APP_URL` with `/pair` | The page or app link a QR code opens, which gets `?code=` |
+/// | `DEVICE_PAIRING_TOKEN_PREFIX` | empty | What new tokens' secrets start with, such as `hbd_`, for secret scanners |
 ///
 /// Or set them in code:
 ///
@@ -38,6 +39,11 @@ pub struct DevicePairingConfig {
     /// `myapp://pair`; `?code=` is added to it. `None` is `APP_URL` with `/pair`.
     #[env("DEVICE_PAIRING_URL")]
     pub url: Option<String>,
+    /// What each new token's secret starts with, such as `hbd_`, so secret scanners such as
+    /// GitHub's know the tokens: letters, digits, `_` and `-`. Tokens made before it changed keep
+    /// working.
+    #[env("DEVICE_PAIRING_TOKEN_PREFIX", default = "")]
+    pub token_prefix: String,
 }
 
 impl DevicePairingConfig {
@@ -60,6 +66,17 @@ impl DevicePairingConfig {
             if !(least..=most).contains(&value) {
                 return Err(format!("{setting} is {value}: give {least} to {most}"));
             }
+        }
+        // It goes in an `Authorization` header...
+        if !self
+            .token_prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(format!(
+                "DEVICE_PAIRING_TOKEN_PREFIX is {:?}: give letters, digits, _ and -",
+                self.token_prefix
+            ));
         }
         Ok(())
     }

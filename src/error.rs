@@ -39,10 +39,18 @@ pub enum Error {
     },
 
     /// With the `organization` feature: the device was paired in another organization than the
-    /// request is for, or the request is for none.
+    /// request is for, the request is for none, or the device was paired outside any.
     #[error("This device isn't paired with this organization.")]
     #[status(403)]
     OtherOrganization,
+
+    /// With the `organization` feature: [`pair_device`](crate::HasDevices::pair_device) ran
+    /// outside any organization, so its device couldn't be held to one.
+    #[error(
+        "pair_device needs the current organization with the organization feature: make the pairing on a route behind IdentifyOrganization, or inside organization.execute(..)"
+    )]
+    #[status(500)]
+    NoOrganization,
 
     /// [`Pairing::claim`](crate::Pairing::claim) ran inside a database transaction, whose rollback
     /// would undo the claim's count with a `database` cache store, and with it the limit on

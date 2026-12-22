@@ -1,6 +1,9 @@
 //! Pairing a device end to end: the code, the claim, the token and the guard, on any key type,
 //! and what keeps it safe: hashes only, one device a code on any number of servers, expiry, the
-//! claim limit, revoking and idle tokens.
+//! claim limit, revoking and idle tokens. Without the `organization` feature, which holds every
+//! device to an organization: `tests/organization.rs` has those.
+
+#![cfg(not(feature = "organization"))]
 
 mod common;
 
@@ -9,8 +12,11 @@ use common::{
     refusal,
 };
 use hmac::{Hmac, KeyInit, Mac};
+use laravel::auth::Authenticatable;
 use laravel::db;
 use laravel::event;
+use laravel::hash::PasswordHash;
+use laravel::model::model;
 use laravel::rate_limit::TooManyAttempts;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -199,6 +205,47 @@ async fn the_code_and_the_token_are_kept_only_as_hashes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_prefix_marks_new_tokens_and_old_ones_still_work() {
+    // The second server has the prefix, as after the deploy that set it...
+    let cluster = cluster_with(2, |url, i| {
+        let app = application(url);
+        if i == 1 {
+            app.with_env("DEVICE_PAIRING_TOKEN_PREFIX", "hbd_")
+        } else {
+            app
+        }
+    })
+    .await;
+    let maya = cluster.on(async || person("Maya").await).await;
+    let old = cluster
+        .on(async || Pairing::claim(&pairing(&maya).await.code, "iPad").await)
+        .await
+        .unwrap()
+        .token;
+    let new = cluster.apps[1]
+        .scope(async || Pairing::claim(&pairing(&maya).await.code, "TV").await)
+        .await
+        .unwrap()
+        .token;
+    let (_, secret) = new.split_once('|').unwrap();
+    assert!(secret.starts_with("hbd_") && secret.len() == 44, "{new}");
+    let stored = cluster
+        .on(async || DeviceToken::find_token(&new).await)
+        .await
+        .unwrap()
+        .unwrap()
+        .token;
+    assert_eq!(stored, hex::encode(Sha256::digest(secret.as_bytes())));
+    for token in [&old, &new] {
+        cluster.apps[1]
+            .get("/api/me")
+            .token(token)
+            .await
+            .assert_ok();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_code_pairs_one_device_when_many_claim_it_at_once() {
     let cluster = cluster(4).await;
     let code = cluster
@@ -275,6 +322,22 @@ async fn a_code_works_until_it_expires() {
         })
         .await;
 
+    // 1 to 1440 minutes, as DEVICE_PAIRING_MINUTES: a code that lives longer is guessed longer...
+    cluster
+        .on(async || {
+            let maya = person("Maya").await;
+            for lifetime in [1441.minutes(), 30.days(), 59.seconds(), (-5).minutes()] {
+                let refused = maya.pair_device().expires_in(lifetime).await.err();
+                let refused = refused.map(|error| error.to_string()).unwrap_or_default();
+                assert!(
+                    refused.contains("give 1 to 1440 minutes"),
+                    "{lifetime}: {refused}"
+                );
+            }
+            maya.pair_device().expires_in(24.hours()).await.unwrap();
+        })
+        .await;
+
     // Just before the end...
     let fresh = common::cluster(1).await;
     fresh.travel_to(T0);
@@ -291,6 +354,8 @@ async fn a_code_works_until_it_expires() {
 async fn claims_are_limited_per_ip_address_right_or_wrong() {
     let cluster = cluster(2).await;
     let app = cluster.app();
+    // The limits fill back up as time passes, so it stands still...
+    cluster.travel_to(T0);
     let code = cluster
         .on(async || pairing(&person("Maya").await).await.code)
         .await;
@@ -328,6 +393,25 @@ async fn claims_are_limited_per_ip_address_right_or_wrong() {
                 let _ = Pairing::claim("AAAA-AAAA", "x").ip(ip.into()).await;
             }
             let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 9);
+            let refused = Pairing::claim("AAAA-AAAA", "x")
+                .ip(ip.into())
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                refused.downcast_ref::<TooManyAttempts>().is_some(),
+                "{refused}"
+            );
+            // ...and its /48, which a tunnel broker gives anyone, ten times as many: the ten
+            // claims from 2001:db8:1:2::/64 above, and ten from each of nine more /64s.
+            for network in 3..12 {
+                for _ in 0..10 {
+                    let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, network, 0, 0, 0, 1);
+                    let refused = Pairing::claim("AAAA-AAAA", "x").ip(ip.into()).await;
+                    assert_eq!(refusal(refused), Error::InvalidCode);
+                }
+            }
+            let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, 12, 0, 0, 0, 1);
             let refused = Pairing::claim("AAAA-AAAA", "x")
                 .ip(ip.into())
                 .await
@@ -448,7 +532,15 @@ async fn a_device_or_all_of_them_can_be_signed_out() {
 
     cluster
         .on(async || {
+            // A code shown but not yet claimed, as one a stranger read off the screen...
+            let pending = pairing(&maya).await;
+            let leos = pairing(&person("Leo").await).await;
             assert_eq!(maya.revoke_devices().await.unwrap(), 2);
+            assert_eq!(
+                refusal(Pairing::claim(&pending.code, "stranger").await),
+                Error::InvalidCode
+            );
+            Pairing::claim(&leos.code, "TV").await.unwrap();
             assert_eq!(maya.revoke_devices().await.unwrap(), 0);
             events.assert_dispatched_times::<DeviceRevoked>(3);
             events.assert_dispatched_where::<DeviceRevoked>(|revoked| revoked.device.name == "TV");
@@ -576,14 +668,14 @@ async fn a_claim_checks_its_input_and_refuses_inside_a_transaction() {
         .await;
 }
 
-/// Whether an application with `envs` boots, and the error that stops it.
-async fn boot(envs: &[(&str, &str)]) -> Result<(), String> {
+/// Whether an application with `provider` and `envs` boots, and the error that stops it.
+async fn boot(provider: DevicePairingServiceProvider, envs: &[(&str, &str)]) -> Result<(), String> {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("APP_KEY", APP_KEY)
         .with_envs(envs.iter().copied())
-        .with_providers(|providers| {
-            providers.add(DevicePairingServiceProvider::new());
+        .with_providers(move |providers| {
+            providers.add(provider.clone());
         })
         .create()
         .boot()
@@ -592,9 +684,47 @@ async fn boot(envs: &[(&str, &str)]) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// A kid of another part of the app, whose morph name is a `Person`'s.
+#[model(table = "kids", morph = "person")]
+pub struct Kid {
+    pub id: String,
+}
+
+impl HasDevices for Kid {}
+
+impl Authenticatable for Kid {
+    type Id = String;
+
+    fn auth_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn boot_names_the_setting_to_fix() {
-    assert_eq!(boot(&[]).await, Ok(()));
+    assert_eq!(boot(DevicePairingServiceProvider::new(), &[]).await, Ok(()));
+    let same = DevicePairingServiceProvider::new()
+        .guard::<Person>()
+        .guard::<Kiosk>()
+        .guard::<Person>();
+    assert_eq!(boot(same, &[]).await, Ok(()));
+    // A device of a `Kid` would sign in as the `Person` with its key...
+    let clash = DevicePairingServiceProvider::new()
+        .guard::<Person>()
+        .guard::<Kid>();
+    let error = boot(clash, &[]).await.expect_err("boot refuses it");
+    assert!(
+        error.contains("pairing::Kid have the same morph name, `person`"),
+        "{error}"
+    );
     for (setting, value, expected) in [
         (
             "DEVICE_PAIRING_MINUTES",
@@ -611,8 +741,13 @@ async fn boot_names_the_setting_to_fix() {
             "0",
             "DEVICE_PAIRING_CLAIMS_PER_MINUTE is 0: give 1 to 10000",
         ),
+        (
+            "DEVICE_PAIRING_TOKEN_PREFIX",
+            "hb d",
+            "DEVICE_PAIRING_TOKEN_PREFIX is \"hb d\": give letters, digits, _ and -",
+        ),
     ] {
-        let error = boot(&[(setting, value)])
+        let error = boot(DevicePairingServiceProvider::new(), &[(setting, value)])
             .await
             .expect_err("boot refuses it");
         assert!(error.contains(expected), "{error}");

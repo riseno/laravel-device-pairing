@@ -47,8 +47,13 @@ impl<M: HasDevices + Authenticatable> RequestGuard for DeviceGuard<M> {
         if device.owner_type != M::META.morph || device.is_idle(&DevicePairingConfig::current()) {
             return Ok(None);
         }
+        // One paired outside any organization, as before the feature was on, works in none: in a
+        // guard before IdentifyOrganization, it would pass, then work in whichever the request
+        // names...
         #[cfg(feature = "organization")]
-        if device.organization_id != crate::models::owner::current_organization() {
+        if device.organization_id == 0
+            || device.organization_id != crate::models::owner::current_organization()
+        {
             return Err(crate::Error::OtherOrganization.into());
         }
         let Some(owner) = device.owner::<M>().await? else {

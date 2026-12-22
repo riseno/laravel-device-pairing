@@ -33,7 +33,15 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// ```
 #[derive(Clone, Default)]
 pub struct DevicePairingServiceProvider {
-    guards: Vec<fn(&mut Registrar)>,
+    guards: Vec<Guard>,
+}
+
+/// A guard to register: its model, by its type's name and its morph name, and how.
+#[derive(Clone)]
+struct Guard {
+    model: &'static str,
+    morph: &'static str,
+    register: fn(&mut Registrar),
 }
 
 impl DevicePairingServiceProvider {
@@ -45,11 +53,16 @@ impl DevicePairingServiceProvider {
 
     /// Registers the guard for devices paired to `M`, so
     /// [`authenticate::<M>()`](crate::authenticate) can protect routes. Register it once for each
-    /// model devices sign in as.
+    /// model devices sign in as; booting fails for two whose morph names are the same, as a device
+    /// of one would sign in as the other.
     #[must_use]
     pub fn guard<M: HasDevices + Authenticatable>(mut self) -> Self {
-        self.guards.push(|app| {
-            app.singleton(async |_| Ok(DeviceGuard::<M>::new()));
+        self.guards.push(Guard {
+            model: std::any::type_name::<M>(),
+            morph: M::META.morph,
+            register: |app| {
+                app.singleton(async |_| Ok(DeviceGuard::<M>::new()));
+            },
         });
         self
     }
@@ -62,8 +75,8 @@ impl ServiceProvider for DevicePairingServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(migrations());
-        for register in &self.guards {
-            register(app);
+        for guard in &self.guards {
+            (guard.register)(app);
         }
         console::register(app);
         #[cfg(feature = "organization")]
@@ -71,6 +84,20 @@ impl ServiceProvider for DevicePairingServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        for (i, guard) in self.guards.iter().enumerate() {
+            if let Some(other) = self.guards[..i]
+                .iter()
+                .find(|other| other.model != guard.model && other.morph == guard.morph)
+            {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "{} and {} have the same morph name, `{}`, so a device of one would sign in as the other: give one another with #[model(morph = \"..\")]",
+                        other.model, guard.model, guard.morph
+                    ),
+                ));
+            }
+        }
         app.config()
             .section::<DevicePairingConfig>()
             .check()
@@ -86,12 +113,14 @@ async fn forget_organization(
     use crate::{DeviceToken, Pairing};
 
     let id = event.organization.id;
-    DeviceToken::query()
-        .filter(DeviceToken::organization_id.eq(id))
-        .delete()
-        .await?;
+    // Pairings first: a claim that spent one before this commits its token before the tokens go,
+    // and one after finds nothing to spend...
     Pairing::query()
         .filter(Pairing::organization_id.eq(id))
+        .delete()
+        .await?;
+    DeviceToken::query()
+        .filter(DeviceToken::organization_id.eq(id))
         .delete()
         .await?;
     Ok(())

@@ -8,8 +8,9 @@
 
 mod common;
 
-use common::{Cluster, User, base, cluster_with, user};
+use common::{Cluster, User, base, cluster_with, refusal, user};
 use laravel::auth::{Authenticatable, Authenticated};
+use laravel::db::Json as Column;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::Json;
@@ -18,10 +19,12 @@ use laravel::str::Uuid;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
+use laravel_device_pairing::Error;
 use laravel_device_pairing::prelude::*;
 use laravel_organization::prelude::*;
 use laravel_organization::{HasOrganizations, OrganizationServiceProvider};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 laravel::db::migrations!(fn organization_migrations = "tests/organization-migrations");
 
@@ -232,23 +235,38 @@ async fn a_device_works_only_in_the_family_it_was_paired_in() {
         .assert_ok()
         .assert_json_path("name", "Leo");
 
-    // A pairing made outside any family works in none.
+    // No pairing is made outside any family, and a device paired outside one, as before the
+    // feature was on, works in none: with the guard first, it would work in whichever the request
+    // names...
     let stray = app
         .scope(async || {
             let kid = smiths
                 .execute(|| create!(Kid { name: "Ada" }))
                 .await
                 .unwrap();
-            let pairing = kid.pair_device().await.unwrap();
-            assert_eq!(pairing.pairing.organization_id, 0);
-            let paired = Pairing::claim(&pairing.code, "Ada's iPad").await.unwrap();
-            assert_eq!(paired.organization, None);
-            paired.token
+            assert_eq!(refusal(kid.pair_device().await), Error::NoOrganization);
+            let device = DeviceToken::create()
+                .owner_type("kid")
+                .owner_id(kid.id.to_string())
+                .organization_id(0)
+                .name("Ada's iPad")
+                .token(hex::encode(Sha256::digest("stray")))
+                .abilities(Column(vec!["*".to_owned()]))
+                .await
+                .unwrap();
+            format!("{}|stray", device.id)
         })
         .await;
-    get(&app, "/api/me", &stray, Some(&smiths.slug))
-        .await
-        .assert_status(403);
+    for (path, slug) in [
+        ("/api/me", &smiths.slug),
+        ("/api/backwards/me", &smiths.slug),
+        ("/api/backwards/me", &joneses.slug),
+    ] {
+        get(&app, path, &stray, Some(slug))
+            .await
+            .assert_status(403)
+            .assert_json(&refused);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
