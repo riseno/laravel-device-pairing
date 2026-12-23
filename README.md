@@ -8,13 +8,13 @@ Pair a device to an account in Laravel Rust apps: a signed-in phone shows a QR c
 
 ## Requirements
 
-Rust 1.99, Laravel Rust 0.4 (`laravel-rust =0.4.0`), and PostgreSQL, MySQL or SQLite. The `organization` feature works with [laravel-organization](https://crates.io/crates/laravel-organization) 0.4.
+Rust 1.99, Laravel Rust 0.5 (`laravel-rust =0.5.0`; 0.1 is for Laravel Rust 0.4), and PostgreSQL, MySQL or SQLite. The `organization` feature works with [laravel-organization](https://crates.io/crates/laravel-organization) 0.5.
 
 ## Install
 
 ```toml
 [dependencies]
-laravel-device-pairing = { version = "0.1", features = ["organization", "qr"] }
+laravel-device-pairing = { version = "0.2", features = ["organization", "qr"] }
 ```
 
 Leave out `organization` without [laravel-organization](https://crates.io/crates/laravel-organization), and `qr` if the app draws its QR codes itself.

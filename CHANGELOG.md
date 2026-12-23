@@ -3,6 +3,14 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.0
+
+Released on 2026-12-23, for Laravel Rust 0.5 (`laravel-rust =0.5.0`) and, with the `organization` feature, laravel-organization 0.5. 0.1 is for Laravel Rust 0.4.
+
+- Builds on `laravel-rust =0.5.0`. Forced changes: none. No code changed and the public API is the same as 0.1.0.
+- Laravel Rust 0.5 runs a write outside a transaction again if the connection drops. The writes here outside one: `Pairing::create` (the `code_hash` is unique, so a repeat after a commit fails and leaves the first pairing, whose code was never shown, to expire), `DeviceToken::revoke` (a repeat finds the row gone and returns `false`, so `DeviceRevoked` isn't dispatched, though the token is revoked), the `last_used_at` update, and the prune deletes (the same row again). Claiming runs the delete that spends the code and the token's insert in one transaction.
+- `Pairing::claim` already counts claims per IPv6 `/64` (and `/48`) itself, so Laravel Rust 0.5's `request.ip_network()` changes nothing here.
+
 ## 0.1.0
 
 Released on 2026-12-22.

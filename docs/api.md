@@ -140,5 +140,5 @@ The owner is kept by its morph name (`M::META.morph`: the struct's name in snake
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.4: the current organization on each pairing and token, which every one needs (`Error::NoOrganization` outside one), the guard's `OtherOrganization` refusal and its `OrganizationNotIdentified` before `IdentifyOrganization::guests()`, the slug in `PairedDevice`, and an organization's purge deleting its rows. Owners are loaded inside `without_organization_scope`, so a scoped owner works; row-level security still holds it to the current organization |
+| `organization` | laravel-organization 0.5: the current organization on each pairing and token, which every one needs (`Error::NoOrganization` outside one), the guard's `OtherOrganization` refusal and its `OrganizationNotIdentified` before `IdentifyOrganization::guests()`, the slug in `PairedDevice`, and an organization's purge deleting its rows. Owners are loaded inside `without_organization_scope`, so a scoped owner works; row-level security still holds it to the current organization |
 | `qr` | `NewPairing::qr_svg()`, through the `qrcode` crate (MIT or Apache-2.0) |
